@@ -1,4 +1,7 @@
-const API_BASE = "http://localhost:8000";
+// VITE_API_BASE is baked in at build time (Vite convention) — set it in the frontend's
+// deployment platform (e.g. Vercel project settings) to the deployed backend's URL and
+// redeploy. Falls back to the local backend for `npm run dev`.
+const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:8000";
 
 async function asJson(response) {
   const data = await response.json();
