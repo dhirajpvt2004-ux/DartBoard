@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(nohup npm run dev -- --port 5500)",
+      "Read(//private/tmp/**)"
+    ]
+  }
+}

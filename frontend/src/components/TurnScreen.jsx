@@ -1,0 +1,153 @@
+import { useState } from "react";
+import { RING_OPTIONS, SEGMENT_OPTIONS, ROUNDS_PER_MATCH, computeScore } from "../utils";
+import { analyzeTurn, confirmTurn } from "../api";
+
+export default function TurnScreen({ sessionId, slot, round, playerName, onConfirmed }) {
+  const [file, setFile] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [darts, setDarts] = useState(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [status, setStatus] = useState("");
+
+  function handleFileChange(e) {
+    const selected = e.target.files[0];
+    if (!selected) return;
+    setFile(selected);
+    setPreviewUrl(URL.createObjectURL(selected));
+    setDarts(null);
+    setStatus("");
+  }
+
+  async function handleAnalyze() {
+    setAnalyzing(true);
+    setStatus("Reading the board…");
+    try {
+      const result = await analyzeTurn(sessionId, slot, file);
+      if (result.error) {
+        setStatus(result.error);
+        return;
+      }
+      setDarts(result.darts.map((d) => ({ ...d, score: computeScore(d.segment, d.ring) })));
+      setStatus("Check the darts below and correct anything that looks wrong.");
+    } catch (err) {
+      setStatus("Couldn't reach the backend. Is it running?");
+    } finally {
+      setAnalyzing(false);
+    }
+  }
+
+  function updateDart(index, field, value) {
+    setDarts((prev) =>
+      prev.map((d, i) => {
+        if (i !== index) return d;
+        const next = { ...d, [field]: value };
+        next.score = computeScore(next.segment, next.ring);
+        return next;
+      })
+    );
+  }
+
+  function addDart() {
+    setDarts((prev) => [...(prev || []), { segment: 20, ring: "single", score: 20 }]);
+  }
+
+  function removeDart(index) {
+    setDarts((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  async function handleConfirm() {
+    setConfirming(true);
+    try {
+      const total = darts.reduce((sum, d) => sum + d.score, 0);
+      const { game } = await confirmTurn(sessionId, slot, round, darts, total);
+      onConfirmed(game);
+    } catch (err) {
+      setStatus("Couldn't save this turn. Try again.");
+    } finally {
+      setConfirming(false);
+    }
+  }
+
+  const total = darts ? darts.reduce((sum, d) => sum + d.score, 0) : 0;
+
+  return (
+    <div className="card turn-card">
+      <div className="turn-header">
+        <span className="turn-round-badge">
+          Round {round} of {ROUNDS_PER_MATCH}
+        </span>
+        <h2>{playerName}&rsquo;s Throw</h2>
+      </div>
+
+      <input type="file" accept="image/*" capture="environment" onChange={handleFileChange} />
+
+      {previewUrl && <img className="turn-preview" src={previewUrl} alt="Dartboard photo preview" />}
+
+      {file && !darts && (
+        <button className="btn btn-primary" onClick={handleAnalyze} disabled={analyzing}>
+          {analyzing ? "Scoring…" : "Score It"}
+        </button>
+      )}
+
+      {status && <p className="turn-status">{status}</p>}
+
+      {darts && (
+        <div className="darts-editor">
+          <table className="darts-table">
+            <thead>
+              <tr>
+                <th>Segment</th>
+                <th>Ring</th>
+                <th>Score</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {darts.map((dart, i) => (
+                <tr key={i}>
+                  <td>
+                    <select value={dart.segment} onChange={(e) => updateDart(i, "segment", e.target.value)}>
+                      {SEGMENT_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <select value={dart.ring} onChange={(e) => updateDart(i, "ring", e.target.value)}>
+                      {RING_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt.replace("_", " ")}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="darts-score">{dart.score}</td>
+                  <td>
+                    <button type="button" className="btn-icon" onClick={() => removeDart(i)} aria-label="Remove dart">
+                      ×
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <button type="button" className="btn btn-secondary" onClick={addDart}>
+            + Add dart
+          </button>
+
+          <div className="turn-total">
+            Total: <span>{total}</span>
+          </div>
+
+          <button className="btn btn-primary" onClick={handleConfirm} disabled={confirming}>
+            {confirming ? "Saving…" : "Confirm & Continue"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
