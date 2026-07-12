@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 ## What this is
 
 A dartboard scoring app: users photograph a dartboard with darts stuck in it, and Gemini's
