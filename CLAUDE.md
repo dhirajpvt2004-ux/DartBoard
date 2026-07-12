@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A dartboard scoring app: users photograph a dartboard with darts stuck in it, and Gemini's
-vision API scores the throw(s). Matches are 2 players, best of `ROUNDS_PER_MATCH` (currently 3)
-rounds — highest score each round wins it, and majority of rounds wins the match. Manual score
-correction after every photo, a same-day-only session sidebar (no long-term history) with
+vision API scores the throw(s). Matches are 2 players, best of a per-match configurable number
+of rounds (1-5, default 3, chosen at setup) — highest score each round wins it, and majority of
+rounds wins the match. Manual score correction after every photo, a same-day-only session sidebar (no long-term history) with
 per-game delete, a round-by-round win tracker, and an optional post-match performance report
 (ring accuracy + which board quadrant a player favors). No custom computer vision — all scoring
 is done by sending the photo + a structured prompt to the Gemini API and parsing its JSON response.
@@ -83,21 +83,32 @@ an accident.
   also explicitly hard-delete any single session early via `DELETE /api/game/{session_id}`
   (`delete_session()`) — same destructive semantics, just triggered on demand instead of by
   day rollover, for trimming a sidebar that's gotten cluttered.
-- **A match is turn-based across both players, best of `ROUNDS_PER_MATCH` rounds — not
+- **A match is turn-based across both players, best of a per-match `rounds_per_match` — not
   concurrent.** A session is created via `POST /api/game/start` with a `player_names` list
-  (validated to exactly `MIN_PLAYERS`/`MAX_PLAYERS`, currently both 2) and a `with_report`
-  flag (see performance report below). For each round, each player's turn:
-  `POST /api/game/{session_id}/analyze/{slot}` sends a photo to Gemini and returns a
-  *suggested* score — this does NOT persist anything. The frontend then lets the user
-  manually correct the suggestion (segment/ring per dart, recomputing score client-side)
-  before calling `POST /api/game/{session_id}/confirm/{slot}/{round_num}`, which is what
-  actually writes to SQLite. This two-step analyze/confirm split is intentional: manual
-  correction always happens before a score is locked in, so round/match winner computation
-  never uses an uncorrected Gemini guess.
+  (validated to exactly `MIN_PLAYERS`/`MAX_PLAYERS`, currently both 2), a `with_report` flag
+  (see performance report below), and a `rounds` field (validated to `MIN_ROUNDS`-`MAX_ROUNDS`,
+  currently 1-5, defaulting to `DEFAULT_ROUNDS` = 3) chosen via a dropdown on `SetupScreen`.
+  Unlike `MIN_PLAYERS`/`MAX_PLAYERS`, round count is genuinely per-match, not a fixed global:
+  it's persisted as the `rounds_per_match` column on the `sessions` row (added via an
+  `ALTER TABLE ... ADD COLUMN` migration in `init_db()` for pre-existing `history.db` files,
+  defaulting existing rows to `DEFAULT_ROUNDS`) and threaded through `GameSession`/
+  `HistoryEntry`/`StartGameRequest` — every place that used to reference a global
+  `ROUNDS_PER_MATCH` constant now takes `rounds_per_match` as a parameter instead
+  (`build_round_summaries()`, `validate_round_or_400()`, etc.). The frontend mirrors
+  `MIN_ROUNDS`/`MAX_ROUNDS`/`DEFAULT_ROUNDS` in `utils.js` and reads the chosen count back off
+  `game.rounds_per_match` (see `RoundTracker.jsx`, `TurnScreen.jsx`) rather than a constant.
+  For each round, each player's turn: `POST /api/game/{session_id}/analyze/{slot}` sends a
+  photo to Gemini and returns a *suggested* score — this does NOT persist anything. The
+  frontend then lets the user manually correct the suggestion (segment/ring per dart,
+  recomputing score client-side) before calling
+  `POST /api/game/{session_id}/confirm/{slot}/{round_num}`, which is what actually writes to
+  SQLite. This two-step analyze/confirm split is intentional: manual correction always happens
+  before a score is locked in, so round/match winner computation never uses an uncorrected
+  Gemini guess.
 - All round/winner state is derived, not stored redundantly: `build_round_summaries()` computes
   each round's per-player scores and round winner straight from `darts`/`turns`;
   `compute_rounds_won()` tallies non-tied round wins per player name; `compute_current_round()`
-  returns the first round not yet finished by both players (or `ROUNDS_PER_MATCH + 1` once the
+  returns the first round not yet finished by both players (or `rounds_per_match + 1` once the
   match is done); `compute_match_winner()` requires every round to have both players' scores
   before declaring a match winner (majority of round wins; a tie in rounds-won is a tied match).
 - **Performance report** (`build_player_report()` / `MatchReport`): when a session was started
@@ -122,8 +133,13 @@ an accident.
 
 **Frontend is a Vite + React app** (`frontend/`, component-based, no vanilla-JS state
 machine anymore). Key pieces:
-- `src/api.js` — thin fetch wrapper around every backend endpoint; `API_BASE` is hardcoded
-  to `http://localhost:8000`, update it when pointing at a deployed backend.
+- `src/api.js` — thin fetch wrapper around every backend endpoint; `API_BASE` reads
+  `import.meta.env.VITE_API_BASE` (a Vite build-time env var, set in `.env`/`.env.example` or
+  the deployment platform's project settings) and falls back to `http://localhost:8000` for
+  `npm run dev`. `frontend/.env.example` currently points at a deployed Railway backend URL —
+  the backend has been deployed there out-of-band (no Railway config/Procfile checked into
+  this repo), so treat that URL as informational, not something this repo provisions or
+  manages.
 - `src/utils.js` — `computeScore()` (client-side score calc mirroring the backend's rules),
   `getNextTurn(game)` (derives whose turn/round is next purely from the `GameSession`
   response — no separate client-side turn counter to drift out of sync with the server),
@@ -163,12 +179,15 @@ machine anymore). Key pieces:
 - Manual score correction in the UI is considered essential, not optional — vision
   models aren't reliable on thin ring boundaries, so don't remove or bypass the
   analyze/confirm split described above.
-- Out of scope for now: user accounts, a custom-trained CV model, and deployment
-  (frontend/backend hosting choices exist in the original spec doc but haven't been acted
-  on — everything currently runs local-only). Multi-round play *is* in scope now — it was
-  previously listed as out of scope until explicitly requested. `ROUNDS_PER_MATCH` has been
-  tuned down from 5 to 3 by request; both backend (`main.py`) and frontend (`utils.js`) read
-  from this single constant, so changing it again is a one-line change in each file.
+- Out of scope for now: user accounts and a custom-trained CV model. Deployment is now
+  partially acted on — the backend has been deployed to Railway (out-of-band; no Railway
+  config/IaC lives in this repo) and the frontend points at it via `VITE_API_BASE` — but CORS
+  is still wide open (`allow_origins=["*"]`) and there's no auth, so treat this as a dev/demo
+  deployment, not a hardened one. Multi-round play *is* in scope now — it was previously
+  listed as out of scope until explicitly requested, and later evolved further: round count
+  is no longer a single tuned constant, it's chosen per match (`MIN_ROUNDS`-`MAX_ROUNDS`,
+  currently 1-5) and stored per-session as `rounds_per_match` — see the `GameSession`
+  architecture bullet above before assuming there's still one global round count to tweak.
 - History is intentionally same-day-only and destructive on rollover or explicit delete (see
   `purge_stale_sessions()` / `delete_session()` above) — don't reintroduce permanent
   cross-day history without the user asking again, since that was a deliberate scope
