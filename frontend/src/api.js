@@ -6,11 +6,11 @@ async function asJson(response) {
   return data;
 }
 
-export function startGame(playerNames, withReport) {
+export function startGame(playerNames, withReport, rounds) {
   return fetch(`${API_BASE}/api/game/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ player_names: playerNames, with_report: withReport }),
+    body: JSON.stringify({ player_names: playerNames, with_report: withReport, rounds }),
   }).then(asJson);
 }
 

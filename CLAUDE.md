@@ -5,11 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A dartboard scoring app: users photograph a dartboard with darts stuck in it, and Gemini's
-vision API scores the throw(s). Matches are 2 players, best of 5 rounds — highest score
-each round wins it, and majority of rounds wins the match. Manual score correction after
-every photo, and a same-day-only session sidebar (no long-term history). No custom computer
-vision — all scoring is done by sending the photo + a structured prompt to the Gemini API
-and parsing its JSON response.
+vision API scores the throw(s). Matches are 2 players, best of `ROUNDS_PER_MATCH` (currently 3)
+rounds — highest score each round wins it, and majority of rounds wins the match. Manual score
+correction after every photo, a same-day-only session sidebar (no long-term history) with
+per-game delete, a round-by-round win tracker, and an optional post-match performance report
+(ring accuracy + which board quadrant a player favors). No custom computer vision — all scoring
+is done by sending the photo + a structured prompt to the Gemini API and parsing its JSON response.
 
 ## Commands
 
@@ -23,7 +24,7 @@ uvicorn main:app --reload --port 8000
 Test the API directly at `http://localhost:8000/docs` (FastAPI's auto-generated Swagger UI)
 before touching the frontend — fastest feedback loop for prompt/endpoint changes.
 
-There is no test suite or linter configured yet. Sanity-check backend changes with:
+There is no backend test suite or linter configured. Sanity-check backend changes with:
 ```
 python3 -m py_compile main.py
 ```
@@ -33,7 +34,10 @@ Frontend (run from `frontend/`) is a Vite + React app, not a static file server:
 npm install       # first time / after dep changes
 npm run dev       # dev server, defaults to http://localhost:5173 (or pass --port)
 npm run build     # production build, output in dist/
+npm run lint      # oxlint (config in .oxlintrc.json — react + oxc plugins)
 ```
+There is no frontend test suite configured; `npm run build` is the fastest way to catch a
+broken import or JSX error without opening a browser.
 
 ## Architecture
 
@@ -63,7 +67,7 @@ an accident.
 - **Persistence is SQLite**, one file at `backend/history.db` (gitignored, auto-created by
   `init_db()` on import). Four tables: `sessions`, `players` (one row per session per slot,
   `slot` is the player's index — currently always 0 or 1), `darts` (one row per dart per
-  confirmed round-turn, has a `round` column 1-5), and `turns` (marks a `(session_id, slot,
+  confirmed round-turn, has a `round` column), and `turns` (marks a `(session_id, slot,
   round)` as confirmed regardless of dart count — needed because a turn with zero visible
   darts leaves no rows in `darts`, and completion can't be inferred from an absent row).
   There is no ORM — all access is raw `sqlite3` via `get_conn()`, opened fresh per call.
@@ -75,13 +79,17 @@ an accident.
   any session (and its players/darts/turns rows) whose `created_at` date isn't today — called
   at process startup, on every `POST /api/game/start`, and on every `GET /api/history`. This
   is intentionally destructive: there is no archive, no "view last week's games." The sidebar
-  and `/api/history` only ever need today's games, so that's the only thing kept.
-- **A match is turn-based across both players, best of `ROUNDS_PER_MATCH` (5) rounds — not
+  and `/api/history` only ever need today's games, so that's the only thing kept. A user can
+  also explicitly hard-delete any single session early via `DELETE /api/game/{session_id}`
+  (`delete_session()`) — same destructive semantics, just triggered on demand instead of by
+  day rollover, for trimming a sidebar that's gotten cluttered.
+- **A match is turn-based across both players, best of `ROUNDS_PER_MATCH` rounds — not
   concurrent.** A session is created via `POST /api/game/start` with a `player_names` list
-  (validated to exactly `MIN_PLAYERS`/`MAX_PLAYERS`, currently both 2). For each round, each
-  player's turn: `POST /api/game/{session_id}/analyze/{slot}` sends a photo to Gemini and
-  returns a *suggested* score — this does NOT persist anything. The frontend then lets the
-  user manually correct the suggestion (segment/ring per dart, recomputing score client-side)
+  (validated to exactly `MIN_PLAYERS`/`MAX_PLAYERS`, currently both 2) and a `with_report`
+  flag (see performance report below). For each round, each player's turn:
+  `POST /api/game/{session_id}/analyze/{slot}` sends a photo to Gemini and returns a
+  *suggested* score — this does NOT persist anything. The frontend then lets the user
+  manually correct the suggestion (segment/ring per dart, recomputing score client-side)
   before calling `POST /api/game/{session_id}/confirm/{slot}/{round_num}`, which is what
   actually writes to SQLite. This two-step analyze/confirm split is intentional: manual
   correction always happens before a score is locked in, so round/match winner computation
@@ -90,12 +98,24 @@ an accident.
   each round's per-player scores and round winner straight from `darts`/`turns`;
   `compute_rounds_won()` tallies non-tied round wins per player name; `compute_current_round()`
   returns the first round not yet finished by both players (or `ROUNDS_PER_MATCH + 1` once the
-  match is done); `compute_match_winner()` requires all 5 rounds to have both players' scores
+  match is done); `compute_match_winner()` requires every round to have both players' scores
   before declaring a match winner (majority of round wins; a tie in rounds-won is a tied match).
+- **Performance report** (`build_player_report()` / `MatchReport`): when a session was started
+  with `with_report=True`, `load_session()` computes a per-player report once the match is
+  complete — total darts/score/average, a ring-type breakdown (single/double/triple/bull/miss
+  counts), and a favorite-quadrant stat. The quadrant mapping (`QUADRANT_SEGMENTS` /
+  `SEGMENT_TO_QUADRANT`) is a fixed lookup table, not anything derived from pixel position —
+  segments are already read off the board by printed number independent of photo rotation (see
+  `SCORE_PROMPT`), and a standard board's 20 segments (18° each) divide evenly into 4
+  compass quadrants of exactly 5 consecutive segments apiece in the board's standard clockwise
+  order starting at 20. There's no dart-level x/y coordinate anywhere in this app — the
+  quadrant a dart counts toward is entirely a function of its segment number. The frontend
+  mirrors this same segment→quadrant table in `utils.js` (`QUADRANT_SEGMENTS`) purely for
+  display labels — if the mapping ever changes, update both.
 - `GET /api/game/{session_id}` and `GET /api/history` both read through `load_session()` /
   `list_history()` — there's no separate "history" data model, a finished session and a live
-  in-progress session are the same row, just with `match_complete`/`winner` filled in once all
-  5 rounds are done.
+  in-progress session are the same row, just with `match_complete`/`winner`/`report` filled in
+  once the match is done.
 - `POST /api/score-dartboard` is a separate, standalone single-photo scoring endpoint
   (no session, no persistence) — kept from the original v1 spec for quick one-off testing
   via `/docs`.
@@ -106,12 +126,28 @@ machine anymore). Key pieces:
   to `http://localhost:8000`, update it when pointing at a deployed backend.
 - `src/utils.js` — `computeScore()` (client-side score calc mirroring the backend's rules),
   `getNextTurn(game)` (derives whose turn/round is next purely from the `GameSession`
-  response — no separate client-side turn counter to drift out of sync with the server).
+  response — no separate client-side turn counter to drift out of sync with the server),
+  plus display-only constants that mirror backend fixed values: `QUADRANT_SEGMENTS` /
+  `QUADRANT_LABELS` (must match `main.py`'s quadrant table), `RING_LABELS`, and
+  `PLAYER_COLORS` (`["blue", "red"]` — slot 0 is always blue, slot 1 always red; this is a
+  hardcoded convention, not a user-configurable color picker, and was deliberately kept that
+  way when last touched).
 - `src/App.jsx` — top-level layout (topbar + sidebar + main content) and screen selection:
   `SetupScreen` (no game) → `TurnScreen` (current round/slot, keyed by `${sessionId}-${round}-${slot}`
   so React remounts fresh state each turn) → `MatchResults` (once `game.match_complete`).
+  Whenever a game is active, `RoundTracker` renders above the current screen.
+- `src/components/RoundTracker.jsx` — a persistent glanceable strip above the active
+  screen: colored player chips on either side and an R1/R2/.../R`ROUNDS_PER_MATCH` box in the
+  middle showing which player won each round so far (colored dot), a tie (`=`), or not-yet-played
+  (`—`) — all derived from `game.rounds`/`game.players`, no extra backend state needed.
+- `src/components/PerformanceReport.jsx` — renders `game.report` (see backend section above)
+  on the results screen when `game.with_report` is true; per player shows dart/score totals,
+  ring breakdown, most-hit segment, and the favorite-quadrant headline stat.
 - `src/components/Sidebar.jsx` — lists today's sessions from `/api/history`, refetched after
-  every start/confirm. Collapses to a slide-in drawer under 800px width.
+  every start/confirm/delete. Each entry has a delete (`×`) button (confirmed via
+  `window.confirm`) that calls `DELETE /api/game/{session_id}`; deleting the currently-open
+  session drops the user back to the setup screen. Collapses to a slide-in drawer under
+  800px width.
 - No service worker / offline install in this rewrite — the old vanilla app's cache-first
   service worker (caching `index.html`/`app.js`/`style.css` by static path) doesn't translate
   to Vite's content-hashed build output, and would go stale exactly the way the old one did.
@@ -129,8 +165,15 @@ machine anymore). Key pieces:
   analyze/confirm split described above.
 - Out of scope for now: user accounts, a custom-trained CV model, and deployment
   (frontend/backend hosting choices exist in the original spec doc but haven't been acted
-  on — everything currently runs local-only). Multi-round play (best of 5) *is* in scope now
-  — it was previously listed as out of scope until explicitly requested.
-- History is intentionally same-day-only and destructive on rollover (see
-  `purge_stale_sessions()` above) — don't reintroduce permanent cross-day history without
-  the user asking again, since that was a deliberate scope decision, not an oversight.
+  on — everything currently runs local-only). Multi-round play *is* in scope now — it was
+  previously listed as out of scope until explicitly requested. `ROUNDS_PER_MATCH` has been
+  tuned down from 5 to 3 by request; both backend (`main.py`) and frontend (`utils.js`) read
+  from this single constant, so changing it again is a one-line change in each file.
+- History is intentionally same-day-only and destructive on rollover or explicit delete (see
+  `purge_stale_sessions()` / `delete_session()` above) — don't reintroduce permanent
+  cross-day history without the user asking again, since that was a deliberate scope
+  decision, not an oversight.
+- Player colors (blue/red) and the quadrant-based performance report were both added by
+  explicit request and are intentionally simple: no color picker, no per-dart coordinates,
+  no persistent cross-match analytics — just a fixed 2-color convention and a same-match
+  segment-number-derived report.

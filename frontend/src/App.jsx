@@ -27,8 +27,8 @@ function App() {
     }
   }
 
-  async function handleStart(playerNames, withReport) {
-    const { session_id, game } = await startGame(playerNames, withReport);
+  async function handleStart(playerNames, withReport, rounds) {
+    const { session_id, game } = await startGame(playerNames, withReport, rounds);
     setSessionId(session_id);
     setGame(game);
     setSidebarOpen(false);
@@ -72,6 +72,7 @@ function App() {
         key={`${sessionId}-${round}-${slot}`}
         sessionId={sessionId}
         round={round}
+        roundsPerMatch={game.rounds_per_match}
         slot={slot}
         playerName={game.players[slot].name}
         onConfirmed={handleConfirmed}

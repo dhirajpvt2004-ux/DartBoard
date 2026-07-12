@@ -58,7 +58,9 @@ GEMINI_MODEL = "gemini-flash-latest"
 
 MIN_PLAYERS = 2
 MAX_PLAYERS = 2
-ROUNDS_PER_MATCH = 3
+MIN_ROUNDS = 1
+MAX_ROUNDS = 5
+DEFAULT_ROUNDS = 3
 
 DB_PATH = Path(__file__).parent / "history.db"
 
@@ -129,6 +131,7 @@ class GameSession(BaseModel):
     session_id: str
     created_at: str
     with_report: bool
+    rounds_per_match: int
     players: list[PlayerState]
     rounds: list[RoundSummary]
     current_round: int
@@ -142,6 +145,7 @@ class HistoryEntry(BaseModel):
     session_id: str
     created_at: str
     with_report: bool
+    rounds_per_match: int
     player_names: list[str]
     rounds_won: dict[str, int]
     match_complete: bool
@@ -151,12 +155,20 @@ class HistoryEntry(BaseModel):
 class StartGameRequest(BaseModel):
     player_names: list[str]
     with_report: bool = True
+    rounds: int = DEFAULT_ROUNDS
 
     @field_validator("player_names")
     @classmethod
     def validate_player_count(cls, v: list[str]) -> list[str]:
         if not (MIN_PLAYERS <= len(v) <= MAX_PLAYERS):
             raise ValueError(f"Must have exactly {MIN_PLAYERS} players")
+        return v
+
+    @field_validator("rounds")
+    @classmethod
+    def validate_rounds(cls, v: int) -> int:
+        if not (MIN_ROUNDS <= v <= MAX_ROUNDS):
+            raise ValueError(f"Rounds must be between {MIN_ROUNDS} and {MAX_ROUNDS}")
         return v
 
 
@@ -181,14 +193,22 @@ def get_conn() -> sqlite3.Connection:
 def init_db() -> None:
     with get_conn() as conn:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,
-                with_report INTEGER NOT NULL
+                with_report INTEGER NOT NULL,
+                rounds_per_match INTEGER NOT NULL DEFAULT {DEFAULT_ROUNDS}
             )
             """
         )
+        # Older history.db files predate the rounds_per_match column — CREATE TABLE IF NOT
+        # EXISTS above is a no-op against them, so it has to be added on separately.
+        existing_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "rounds_per_match" not in existing_columns:
+            conn.execute(
+                f"ALTER TABLE sessions ADD COLUMN rounds_per_match INTEGER NOT NULL DEFAULT {DEFAULT_ROUNDS}"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS players (
@@ -248,12 +268,12 @@ init_db()
 purge_stale_sessions()
 
 
-def create_session(session_id: str, player_names: list[str], with_report: bool) -> None:
+def create_session(session_id: str, player_names: list[str], with_report: bool, rounds_per_match: int) -> None:
     created_at = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO sessions (session_id, created_at, with_report) VALUES (?, ?, ?)",
-            (session_id, created_at, int(with_report)),
+            "INSERT INTO sessions (session_id, created_at, with_report, rounds_per_match) VALUES (?, ?, ?, ?)",
+            (session_id, created_at, int(with_report), rounds_per_match),
         )
         conn.executemany(
             "INSERT INTO players (session_id, slot, name) VALUES (?, ?, ?)",
@@ -345,10 +365,10 @@ def _winner_from_scores(name_score_pairs: list[tuple[str, int]]) -> Optional[Win
     return WinnerInfo(names=winners, is_tie=len(winners) > 1)
 
 
-def build_round_summaries(session_id: str, player_names: list[str]) -> list[RoundSummary]:
+def build_round_summaries(session_id: str, player_names: list[str], rounds_per_match: int) -> list[RoundSummary]:
     round_scores = get_round_scores(session_id)
     summaries = []
-    for round_num in range(1, ROUNDS_PER_MATCH + 1):
+    for round_num in range(1, rounds_per_match + 1):
         scores_by_slot = round_scores.get(round_num, {})
         scores_by_name = {player_names[slot]: score for slot, score in scores_by_slot.items()}
         winner = None
@@ -371,7 +391,7 @@ def compute_current_round(round_summaries: list[RoundSummary]) -> int:
     for summary in round_summaries:
         if summary.winner is None:
             return summary.round
-    return ROUNDS_PER_MATCH + 1
+    return len(round_summaries) + 1
 
 
 def compute_match_winner(round_summaries: list[RoundSummary], rounds_won: dict[str, int]) -> tuple[bool, Optional[WinnerInfo]]:
@@ -432,6 +452,7 @@ def load_session(session_id: str) -> Optional[GameSession]:
 
     player_names = [row["name"] for row in player_rows]
     with_report = bool(session_row["with_report"])
+    rounds_per_match = session_row["rounds_per_match"]
     players = []
     player_reports = []
     for slot, row in enumerate(player_rows):
@@ -445,7 +466,7 @@ def load_session(session_id: str) -> Optional[GameSession]:
             all_darts = [dart for round_darts in darts_by_round.values() for dart in round_darts]
             player_reports.append(build_player_report(row["name"], all_darts))
 
-    round_summaries = build_round_summaries(session_id, player_names)
+    round_summaries = build_round_summaries(session_id, player_names, rounds_per_match)
     rounds_won = compute_rounds_won(round_summaries)
     match_complete, winner = compute_match_winner(round_summaries, rounds_won)
 
@@ -453,6 +474,7 @@ def load_session(session_id: str) -> Optional[GameSession]:
         session_id=session_id,
         created_at=session_row["created_at"],
         with_report=with_report,
+        rounds_per_match=rounds_per_match,
         players=players,
         rounds=round_summaries,
         current_round=compute_current_round(round_summaries),
@@ -475,6 +497,7 @@ def list_history() -> list[HistoryEntry]:
                 session_id=game.session_id,
                 created_at=game.created_at,
                 with_report=game.with_report,
+                rounds_per_match=game.rounds_per_match,
                 player_names=[p.name for p in game.players],
                 rounds_won=game.rounds_won,
                 match_complete=game.match_complete,
@@ -496,9 +519,9 @@ def validate_slot_or_400(game: GameSession, slot: int) -> None:
         raise HTTPException(status_code=400, detail="Invalid player slot")
 
 
-def validate_round_or_400(round_num: int) -> None:
-    if not (1 <= round_num <= ROUNDS_PER_MATCH):
-        raise HTTPException(status_code=400, detail=f"Round must be between 1 and {ROUNDS_PER_MATCH}")
+def validate_round_or_400(round_num: int, rounds_per_match: int) -> None:
+    if not (1 <= round_num <= rounds_per_match):
+        raise HTTPException(status_code=400, detail=f"Round must be between 1 and {rounds_per_match}")
 
 
 # --- Routes ---
@@ -517,7 +540,7 @@ async def score_dartboard(file: UploadFile = File(...)):
 async def start_game(req: StartGameRequest):
     purge_stale_sessions()
     session_id = str(uuid.uuid4())
-    create_session(session_id, req.player_names, req.with_report)
+    create_session(session_id, req.player_names, req.with_report, req.rounds)
     return {"session_id": session_id, "game": load_session(session_id)}
 
 
@@ -536,7 +559,7 @@ async def analyze_turn(session_id: str, slot: int, file: UploadFile = File(...))
 async def confirm_turn(session_id: str, slot: int, round_num: int, req: ConfirmRequest):
     game = get_game_or_404(session_id)
     validate_slot_or_400(game, slot)
-    validate_round_or_400(round_num)
+    validate_round_or_400(round_num, game.rounds_per_match)
     confirm_round(session_id, slot, round_num, req.darts)
     return {"game": load_session(session_id)}
 

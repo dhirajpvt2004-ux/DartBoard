@@ -1,4 +1,4 @@
-import { ROUNDS_PER_MATCH, PLAYER_COLORS } from "../utils";
+import { PLAYER_COLORS } from "../utils";
 
 function roundIndicator(summary, players) {
   if (!summary || !summary.winner) {
@@ -22,6 +22,7 @@ function roundIndicator(summary, players) {
 
 export default function RoundTracker({ game }) {
   const players = game.players;
+  const roundsPerMatch = game.rounds_per_match;
 
   return (
     <div className="round-tracker">
@@ -32,12 +33,12 @@ export default function RoundTracker({ game }) {
 
       <div className="round-tracker-box">
         <div className="round-tracker-labels">
-          {Array.from({ length: ROUNDS_PER_MATCH }, (_, i) => (
+          {Array.from({ length: roundsPerMatch }, (_, i) => (
             <span key={i}>R{i + 1}</span>
           ))}
         </div>
         <div className="round-tracker-dots">
-          {Array.from({ length: ROUNDS_PER_MATCH }, (_, i) => roundIndicator(game.rounds[i], players))}
+          {Array.from({ length: roundsPerMatch }, (_, i) => roundIndicator(game.rounds[i], players))}
         </div>
         <div className="round-tracker-legend">
           {players.map((p, slot) => (

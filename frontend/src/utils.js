@@ -1,4 +1,8 @@
-export const ROUNDS_PER_MATCH = 3;
+// Mirrors backend MIN_ROUNDS/MAX_ROUNDS/DEFAULT_ROUNDS (main.py) — the number of rounds is
+// chosen per match at setup time (StartGameRequest.rounds), not a fixed constant.
+export const MIN_ROUNDS = 1;
+export const MAX_ROUNDS = 5;
+export const DEFAULT_ROUNDS = 3;
 
 export const RING_OPTIONS = ["single", "double", "triple", "outer_bull", "inner_bull", "missed"];
 

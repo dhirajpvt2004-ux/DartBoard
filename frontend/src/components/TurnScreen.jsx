@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { RING_OPTIONS, SEGMENT_OPTIONS, ROUNDS_PER_MATCH, computeScore } from "../utils";
+import { RING_OPTIONS, SEGMENT_OPTIONS, computeScore } from "../utils";
 import { analyzeTurn, confirmTurn } from "../api";
 
-export default function TurnScreen({ sessionId, slot, round, playerName, onConfirmed }) {
+export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, playerName, onConfirmed }) {
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [darts, setDarts] = useState(null);
@@ -75,7 +75,7 @@ export default function TurnScreen({ sessionId, slot, round, playerName, onConfi
     <div className="card turn-card">
       <div className="turn-header">
         <span className="turn-round-badge">
-          Round {round} of {ROUNDS_PER_MATCH}
+          Round {round} of {roundsPerMatch}
         </span>
         <h2>{playerName}&rsquo;s Throw</h2>
       </div>
