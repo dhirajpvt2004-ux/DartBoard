@@ -4,7 +4,7 @@ Photograph a dartboard with darts stuck in it and let Gemini's vision API score 
 no custom computer vision, just a photo, a structured prompt, and a JSON response you can
 correct by hand before it's locked in.
 
-**Live:** [dartsight-frontend.vercel.app](https://dartsight-frontend.vercel.app) (frontend, Vercel) ·
+**Live:** [dartsight.vercel.app](https://dartsight.vercel.app) (frontend, Vercel) ·
 backend on Railway (`dartboard-production-63a0.up.railway.app`)
 
 ## Features
