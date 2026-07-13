@@ -25,16 +25,21 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
     try {
       const result = await analyzeTurn(sessionId, slot, file);
       if (result.error) {
-        setStatus(result.error);
+        setStatus(`${result.error} You can also enter the scores manually below.`);
         return;
       }
       setDarts(result.darts.map((d) => ({ ...d, score: computeScore(d.segment, d.ring) })));
       setStatus("Check the darts below and correct anything that looks wrong.");
     } catch (err) {
-      setStatus("Couldn't reach the backend. Is it running?");
+      setStatus("Couldn't reach the backend. Is it running? You can also enter the scores manually below.");
     } finally {
       setAnalyzing(false);
     }
+  }
+
+  function handleManualEntry() {
+    setDarts([{ segment: 20, ring: "single", score: 20 }]);
+    setStatus("Add each dart manually below.");
   }
 
   function updateDart(index, field, value) {
@@ -84,10 +89,17 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
 
       {previewUrl && <img className="turn-preview" src={previewUrl} alt="Dartboard photo preview" />}
 
-      {file && !darts && (
-        <button className="btn btn-primary" onClick={handleAnalyze} disabled={analyzing}>
-          {analyzing ? "Scoring…" : "Score It"}
-        </button>
+      {!darts && (
+        <div className="turn-actions">
+          {file && (
+            <button className="btn btn-primary" onClick={handleAnalyze} disabled={analyzing}>
+              {analyzing ? "Scoring…" : "Score It"}
+            </button>
+          )}
+          <button type="button" className="btn btn-secondary" onClick={handleManualEntry}>
+            Enter scores manually
+          </button>
+        </div>
       )}
 
       {status && <p className="turn-status">{status}</p>}

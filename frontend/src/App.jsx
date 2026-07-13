@@ -8,15 +8,31 @@ import { startGame, getGame, getHistory, deleteGame } from "./api";
 import { getNextTurn } from "./utils";
 import "./App.css";
 
+function getInitialTheme() {
+  const stored = localStorage.getItem("theme");
+  if (stored === "light" || stored === "dark") return stored;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
 function App() {
   const [sessionId, setSessionId] = useState(null);
   const [game, setGame] = useState(null);
   const [sessions, setSessions] = useState([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [theme, setTheme] = useState(getInitialTheme);
 
   useEffect(() => {
     refreshHistory();
   }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("theme", theme);
+  }, [theme]);
+
+  function toggleTheme() {
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
+  }
 
   async function refreshHistory() {
     try {
@@ -87,6 +103,14 @@ function App() {
           ☰
         </button>
         <h1>🎯 Dartboard Scorer</h1>
+        <button
+          type="button"
+          className="btn-icon theme-toggle"
+          onClick={toggleTheme}
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+        >
+          {theme === "dark" ? "☀️" : "🌙"}
+        </button>
       </header>
 
       <div className="app-body">
@@ -96,6 +120,8 @@ function App() {
           onSelect={handleSelectSession}
           onNewMatch={handleNewMatch}
           onDelete={handleDeleteSession}
+          theme={theme}
+          onToggleTheme={toggleTheme}
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
         />

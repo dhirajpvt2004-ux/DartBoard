@@ -17,10 +17,16 @@
 
 .topbar h1 {
   font-size: 1.25rem;
+  flex: 1;
 }
 
 .sidebar-toggle {
   display: none;
+}
+
+.theme-toggle {
+  margin-left: auto;
+  font-size: 1.1rem;
 }
 
 .app-body {
@@ -510,6 +516,12 @@
   margin: 0.75rem 0;
 }
 
+.turn-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
 .darts-table {
   width: 100%;
   border-collapse: collapse;
@@ -559,7 +571,8 @@
   margin: 0.75rem 0 1rem;
 }
 
-.turn-card > .btn-primary {
+.turn-card > .btn-primary,
+.turn-actions .btn {
   width: 100%;
 }
 

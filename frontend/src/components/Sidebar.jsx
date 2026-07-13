@@ -40,7 +40,7 @@ function GamesList({ sessions, activeSessionId, onSelect, onDelete }) {
   );
 }
 
-export default function Sidebar({ sessions, activeSessionId, onSelect, onNewMatch, onDelete, open, onClose }) {
+export default function Sidebar({ sessions, activeSessionId, onSelect, onNewMatch, onDelete, theme, onToggleTheme, open, onClose }) {
   const [view, setView] = useState("new");
   const today = new Date();
 
@@ -56,6 +56,14 @@ export default function Sidebar({ sessions, activeSessionId, onSelect, onNewMatc
         <div className="sidebar-brand">
           <span className="sidebar-brand-icon">🎯</span>
           <span className="sidebar-brand-name">Dartboard Scorer</span>
+          <button
+            type="button"
+            className="btn-icon theme-toggle"
+            onClick={onToggleTheme}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          >
+            {theme === "dark" ? "☀️" : "🌙"}
+          </button>
         </div>
 
         <nav className="sidebar-nav">
