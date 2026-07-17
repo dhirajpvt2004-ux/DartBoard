@@ -19,10 +19,14 @@ export default function PerformanceReport({ report }) {
               {player.name}
             </div>
 
+            <p className="player-report-style">{player.style_summary}</p>
+
             <div className="player-report-stats">
               <span>{player.total_darts} darts</span>
               <span>{player.total_score} pts</span>
               <span>{player.average_score} avg/dart</span>
+              <span>{player.accuracy_rate}% on target</span>
+              {player.bullseye_count > 0 && <span>{player.bullseye_count} bullseye</span>}
             </div>
 
             <div className="player-report-line">
@@ -40,6 +44,12 @@ export default function PerformanceReport({ report }) {
                 Favors the {QUADRANT_LABELS[player.favorite_quadrant]} quadrant (
                 {QUADRANT_SEGMENTS[player.favorite_quadrant].join(", ")}) — {favoriteQuadrantCount} of{" "}
                 {quadrantTotal} darts ({favoriteQuadrantPct}%)
+              </div>
+            )}
+
+            {player.best_round && (
+              <div className="player-report-line">
+                Best round: Round {player.best_round.round} ({player.best_round.score} pts)
               </div>
             )}
           </div>

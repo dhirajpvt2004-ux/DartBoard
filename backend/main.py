@@ -1,14 +1,14 @@
+import base64
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
+import anthropic
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, field_validator
 
 load_dotenv()
@@ -23,7 +23,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = genai.Client()  # reads GEMINI_API_KEY from env automatically
+client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env automatically
 
 SCORE_PROMPT = """You are analyzing a photograph of a standard dartboard with darts stuck in it.
 
@@ -35,26 +35,53 @@ The board may be photographed at a slight angle or rotation. Read each dart's po
 printed segment numbers on the board (1-20) rather than assuming a fixed orientation — the
 printed numbers are the source of truth regardless of how the photo is rotated or tilted.
 
+Score every dart by where its metal TIP pierces the board — never by the angle of its shaft or
+flight (feathers). A dart's shaft and flight often visually lean across a neighboring segment or
+ring even though the tip itself landed elsewhere; always trace each dart down to the tip before
+assigning its segment or ring. When two or more darts are stuck close together, identify each
+dart's tip individually — do not merge two nearby darts into one, and do not let one dart's
+shaft or flight obscure another dart's tip underneath or behind it.
+
 For every visible dart, determine:
 - segment: the number it landed in (1-20), or "bullseye" if it's in the center circle
 - ring: exactly one of "single", "double", "triple", "outer_bull", "inner_bull", or "missed"
     - "single" = the large single-color (black or white) wedge areas
-    - the thin colored (red/green) ring nearer the edge of the board is "double"
-    - the thin colored (red/green) ring nearer the center (just outside the bullseye) is "triple"
+    - the thin colored (red/green) ring nearer the edge of the board is "double" — on a
+      regulation board this ring sits at roughly 95-100% of the distance from the center to the
+      board's outer edge
+    - the thin colored (red/green) ring nearer the center (just outside the bullseye) is
+      "triple" — it sits at roughly 58-63% of the distance from the center to the board's outer
+      edge, noticeably closer in than the double ring
     - "outer_bull" = the outer bullseye ring (usually green); "inner_bull" = the inner bullseye
       circle (usually red)
     - "missed" = stuck in the board but outside all scoring wedges (e.g. in the wire or backing)
 - score: the point value (double = 2x segment, triple = 3x segment, outer_bull = 25,
   inner_bull = 50, missed = 0)
+- confidence: your own honest certainty in this dart's segment and ring reading —
+    - "high" if the tip's location is visually unambiguous
+    - "medium" if the tip is partially occluded, blurry, or close to a ring boundary, but you
+      still have a clear best guess
+    - "low" if the tip is heavily occluded by another dart, badly blurred, or genuinely sitting
+      right on a ring boundary
+  A human reviews every dart afterward, so flag real uncertainty honestly rather than defaulting
+  to "high" — this is what tells the reviewer which darts need a closer look, so it is only
+  useful if it's accurate.
 
 Base every judgment strictly on what's visible in the image. If a dart's exact ring or segment is
 genuinely hard to tell, give your single best estimate from the clearest visual evidence available
 — never leave a visible dart out of the results. A human reviews and corrects every value
 afterward, so a reasonable best guess is always more useful than an omission.
 
-Respond with ONLY the JSON described by the response schema — no explanation, no markdown."""
+Call the record_dartboard_score tool with every dart you observe."""
 
-GEMINI_MODEL = "gemini-flash-latest"
+CLAUDE_MODEL = "claude-opus-4-8"
+
+# Thinking never actually activates alongside a forced tool_choice (verified empirically —
+# no thinking block is produced even on prompts engineered to require multi-step reasoning),
+# so it's intentionally omitted here rather than added as dead weight. `effort` is the one
+# quality lever that still applies under a forced tool_choice, so it's set to the ceiling: a
+# human reviews every reading anyway, but a wrong read is still a wasted photo and a re-shoot.
+SCORE_OUTPUT_CONFIG = {"effort": "max"}
 
 MIN_PLAYERS = 2
 MAX_PLAYERS = 2
@@ -77,6 +104,30 @@ QUADRANT_SEGMENTS = {
 }
 SEGMENT_TO_QUADRANT = {seg: quad for quad, segs in QUADRANT_SEGMENTS.items() for seg in segs}
 
+# Mirrors frontend/src/utils.js's QUADRANT_LABELS — kept lowercase here since these are
+# interpolated mid-sentence in build_style_summary() rather than shown as standalone labels.
+QUADRANT_LABELS = {
+    "NE": "top-right",
+    "SE": "bottom-right",
+    "SW": "bottom-left",
+    "NW": "top-left",
+}
+
+# Canonical order for ring_breakdown — always populated with all six keys (see
+# build_player_report) so two players' breakdowns line up for comparison even when one of
+# them never hit a given ring type, rather than only listing rings that actually occurred.
+RING_TYPES = ["single", "double", "triple", "outer_bull", "inner_bull", "missed"]
+
+# Human-readable phrasing per ring type, for the style_summary sentence — "missed" is
+# deliberately excluded since favorite_ring only considers scoring rings.
+RING_STYLE_LABELS = {
+    "single": "reliable single hits",
+    "double": "double-ring precision",
+    "triple": "high-risk triple shots",
+    "outer_bull": "the outer bull",
+    "inner_bull": "bullseye strikes",
+}
+
 
 class Dart(BaseModel):
     segment: int | str
@@ -84,8 +135,15 @@ class Dart(BaseModel):
     score: int
 
 
+class AnalyzedDart(Dart):
+    # Only meaningful on a fresh Claude reading — never persisted (confirm_round() only
+    # writes segment/ring/score), so it doesn't appear on Dart itself, which is also used to
+    # reconstruct rounds from SQLite (see get_round_darts()) where no confidence value exists.
+    confidence: Literal["high", "medium", "low"]
+
+
 class ScoreResult(BaseModel):
-    darts: list[Dart]
+    darts: list[AnalyzedDart]
     total_score: int
 
 
@@ -111,6 +169,11 @@ class RoundSummary(BaseModel):
     winner: Optional[WinnerInfo] = None
 
 
+class BestRound(BaseModel):
+    round: int
+    score: int
+
+
 class PlayerReport(BaseModel):
     name: str
     total_darts: int
@@ -121,6 +184,10 @@ class PlayerReport(BaseModel):
     bullseye_count: int
     favorite_segment: Optional[int] = None
     favorite_quadrant: Optional[str] = None
+    accuracy_rate: float
+    favorite_ring: Optional[str] = None
+    best_round: Optional[BestRound] = None
+    style_summary: str
 
 
 class MatchReport(BaseModel):
@@ -341,20 +408,40 @@ def get_round_darts(session_id: str, slot: int) -> dict[int, list[Dart]]:
 # --- Scoring + winner logic ---
 
 
+SCORE_TOOL = {
+    "name": "record_dartboard_score",
+    "description": "Records every dart detected on the dartboard photo.",
+    "input_schema": ScoreResult.model_json_schema(),
+}
+
+
 def analyze_dartboard_photo(image_bytes: bytes, content_type: str | None) -> ScoreResult:
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
-            SCORE_PROMPT,
-            types.Part.from_bytes(data=image_bytes, mime_type=content_type or "image/jpeg"),
+    image_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=1536,
+        output_config=SCORE_OUTPUT_CONFIG,
+        tools=[SCORE_TOOL],
+        tool_choice={"type": "tool", "name": SCORE_TOOL["name"]},
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": SCORE_PROMPT},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": content_type or "image/jpeg",
+                            "data": image_b64,
+                        },
+                    },
+                ],
+            }
         ],
-        config=types.GenerateContentConfig(
-            temperature=0,
-            response_mime_type="application/json",
-            response_schema=ScoreResult,
-        ),
     )
-    return ScoreResult.model_validate_json(response.text)
+    tool_use_block = next(block for block in response.content if block.type == "tool_use")
+    return ScoreResult.model_validate(tool_use_block.input)
 
 
 def _winner_from_scores(name_score_pairs: list[tuple[str, int]]) -> Optional[WinnerInfo]:
@@ -403,8 +490,23 @@ def compute_match_winner(round_summaries: list[RoundSummary], rounds_won: dict[s
     return match_complete, WinnerInfo(names=leaders, is_tie=len(leaders) > 1)
 
 
-def build_player_report(name: str, darts: list[Dart]) -> PlayerReport:
-    ring_breakdown: dict[str, int] = {}
+def build_style_summary(
+    accuracy_rate: float,
+    favorite_ring: Optional[str],
+    favorite_quadrant: Optional[str],
+) -> str:
+    parts = [f"{accuracy_rate}% of darts landed in a scoring area"]
+    if favorite_ring:
+        parts.append(f"most often as {RING_STYLE_LABELS[favorite_ring]}")
+    if favorite_quadrant:
+        parts.append(f"favoring the {QUADRANT_LABELS[favorite_quadrant]} of the board")
+    return ", ".join(parts) + "."
+
+
+def build_player_report(name: str, rounds: list[RoundResult]) -> PlayerReport:
+    darts = [dart for round_result in rounds for dart in round_result.darts]
+
+    ring_breakdown = {ring: 0 for ring in RING_TYPES}
     quadrant_breakdown: dict[str, int] = {}
     segment_counts: dict[int, int] = {}
     bullseye_count = 0
@@ -426,6 +528,17 @@ def build_player_report(name: str, darts: list[Dart]) -> PlayerReport:
     favorite_segment = max(segment_counts, key=segment_counts.get) if segment_counts else None
     favorite_quadrant = max(quadrant_breakdown, key=quadrant_breakdown.get) if quadrant_breakdown else None
 
+    scored_darts = total_darts - ring_breakdown["missed"]
+    accuracy_rate = round(scored_darts / total_darts * 100, 1) if total_darts else 0.0
+
+    scoring_ring_counts = {ring: count for ring, count in ring_breakdown.items() if ring != "missed" and count > 0}
+    favorite_ring = max(scoring_ring_counts, key=scoring_ring_counts.get) if scoring_ring_counts else None
+
+    best_round = None
+    if rounds:
+        top_round = max(rounds, key=lambda r: r.score)
+        best_round = BestRound(round=top_round.round, score=top_round.score)
+
     return PlayerReport(
         name=name,
         total_darts=total_darts,
@@ -436,6 +549,10 @@ def build_player_report(name: str, darts: list[Dart]) -> PlayerReport:
         bullseye_count=bullseye_count,
         favorite_segment=favorite_segment,
         favorite_quadrant=favorite_quadrant,
+        accuracy_rate=accuracy_rate,
+        favorite_ring=favorite_ring,
+        best_round=best_round,
+        style_summary=build_style_summary(accuracy_rate, favorite_ring, favorite_quadrant),
     )
 
 
@@ -463,8 +580,7 @@ def load_session(session_id: str) -> Optional[GameSession]:
         ]
         players.append(PlayerState(name=row["name"], rounds=rounds))
         if with_report:
-            all_darts = [dart for round_darts in darts_by_round.values() for dart in round_darts]
-            player_reports.append(build_player_report(row["name"], all_darts))
+            player_reports.append(build_player_report(row["name"], rounds))
 
     round_summaries = build_round_summaries(session_id, player_names, rounds_per_match)
     rounds_won = compute_rounds_won(round_summaries)

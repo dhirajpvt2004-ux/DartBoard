@@ -1,6 +1,6 @@
 # Dartboard Scorer
 
-Photograph a dartboard with darts stuck in it and let Gemini's vision API score the throw —
+Photograph a dartboard with darts stuck in it and let Claude's vision API score the throw —
 no custom computer vision, just a photo, a structured prompt, and a JSON response you can
 correct by hand before it's locked in.
 
@@ -9,18 +9,18 @@ backend on Railway (`dartboard-production-63a0.up.railway.app`)
 
 ## Features
 
-- **Photo-based scoring, via Gemini.** Snap a photo of the board after a turn; Gemini reads
+- **Photo-based scoring, via Claude.** Snap a photo of the board after a turn; Claude reads
   each dart's segment (1-20 or bullseye) and ring (single/double/triple/outer bull/inner
   bull/missed), independent of how the photo is rotated or angled.
   *Why:* building/training a custom computer-vision model was explicitly out of scope — a
-  vision LLM given a tight, structured JSON schema (`response_schema` + `temperature=0`) gets
-  most of the accuracy without any of that cost.
+  vision LLM given a forced tool call whose schema mirrors the app's own `ScoreResult` model
+  gets most of the accuracy without any of that cost.
 
-- **Manual correction, always (analyze/confirm split).** Every Gemini suggestion is editable —
+- **Manual correction, always (analyze/confirm split).** Every Claude suggestion is editable —
   segment and ring per dart — before it's confirmed. Nothing is written to the database until
   you approve it.
   *Why:* vision models aren't reliable on thin ring boundaries (double/triple rings are only a
-  few millimeters wide in a photo). Rather than chase perfect accuracy, the app treats Gemini's
+  few millimeters wide in a photo). Rather than chase perfect accuracy, the app treats Claude's
   read as a first draft a human always reviews — so a bad guess never silently corrupts a
   match's score.
 
@@ -43,7 +43,7 @@ backend on Railway (`dartboard-production-63a0.up.railway.app`)
   each player's total darts/score/average, a ring-type breakdown (how many singles, doubles,
   triples, bulls, misses), their most-hit segment, and which quadrant of the board they favor.
   *Why:* a small "insights" payoff at the end of a match, for free — it's computed purely from
-  the segment number Gemini already returns per dart (no pixel coordinates needed), because a
+  the segment number Claude already returns per dart (no pixel coordinates needed), because a
   standard board's 20 segments divide evenly into 4 compass quadrants of 5 consecutive segments
   each, in a fixed order that doesn't depend on how the photo was rotated.
 
@@ -71,7 +71,7 @@ Backend (from `backend/`):
 ```
 python3 -m venv venv && source venv/bin/activate   # first time only
 pip install -r requirements.txt                     # first time / after dep changes
-cp .env.example .env                                # then paste a real GEMINI_API_KEY into it
+cp .env.example .env                                # then paste a real ANTHROPIC_API_KEY into it
 uvicorn main:app --reload --port 8000
 ```
 The API docs (Swagger UI) are at `http://localhost:8000/docs`.
@@ -96,8 +96,8 @@ backend other than `http://localhost:8000`.
   read-only filesystem per invocation, which is fundamentally incompatible with this backend's
   design — a single local SQLite file (`backend/history.db`) that's expected to persist across
   requests within the same day. Railway runs the app as one continuous `uvicorn` process with a
-  real filesystem, so the existing SQLite persistence works unmodified. `GEMINI_API_KEY` is set
-  as a Railway environment variable the same way it is locally.
+  real filesystem, so the existing SQLite persistence works unmodified. `ANTHROPIC_API_KEY` is
+  set as a Railway environment variable the same way it is locally.
 
 ## Architecture at a glance
 
@@ -116,6 +116,11 @@ included for reference, not to imply a longer history.
 
 - **Initial build.** Core app: Gemini-based photo scoring, manual segment/ring correction,
   2-player best-of-5 matches, SQLite persistence, same-day session sidebar.
+- **2026-07-17 — Migrated scoring from Gemini to Claude.** `analyze_dartboard_photo()` now calls
+  the Anthropic API (`claude-opus-4-8`) via a forced tool call instead of Gemini's
+  `response_schema` structured-JSON mode; `GEMINI_API_KEY` replaced by `ANTHROPIC_API_KEY`
+  throughout. No behavior change from the user's perspective — same analyze/confirm flow,
+  same `ScoreResult` shape.
 - **12:00 – Title/README pass.** Early documentation cleanup.
 - **Rounds tuned down to 3 (fixed).** `ROUNDS_PER_MATCH` lowered from 5 to 3 by request.
 - **15:29 — "Frontend Update" (largest single change).** Added in this pass:

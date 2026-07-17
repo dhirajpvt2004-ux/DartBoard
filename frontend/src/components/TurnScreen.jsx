@@ -46,7 +46,10 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
     setDarts((prev) =>
       prev.map((d, i) => {
         if (i !== index) return d;
-        const next = { ...d, [field]: value };
+        // Clearing confidence here is deliberate: once the human has edited a dart, Claude's
+        // original certainty about it is no longer meaningful — the row now reflects a manual
+        // read, not the AI's.
+        const next = { ...d, [field]: value, confidence: undefined };
         next.score = computeScore(next.segment, next.ring);
         return next;
       })
@@ -112,6 +115,7 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
                 <th>Segment</th>
                 <th>Ring</th>
                 <th>Score</th>
+                <th>Confidence</th>
                 <th></th>
               </tr>
             </thead>
@@ -137,6 +141,16 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
                     </select>
                   </td>
                   <td className="darts-score">{dart.score}</td>
+                  <td>
+                    {dart.confidence && (
+                      <span
+                        className={`confidence-badge confidence-${dart.confidence}`}
+                        title="Claude's confidence in this read — double-check low/medium darts against the photo"
+                      >
+                        {dart.confidence}
+                      </span>
+                    )}
+                  </td>
                   <td>
                     <button type="button" className="btn-icon" onClick={() => removeDart(i)} aria-label="Remove dart">
                       ×

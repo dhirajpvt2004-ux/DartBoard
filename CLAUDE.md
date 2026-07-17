@@ -4,13 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A dartboard scoring app: users photograph a dartboard with darts stuck in it, and Gemini's
+A dartboard scoring app: users photograph a dartboard with darts stuck in it, and Claude's
 vision API scores the throw(s). Matches are 2 players, best of a per-match configurable number
 of rounds (1-5, default 3, chosen at setup) — highest score each round wins it, and majority of
 rounds wins the match. Manual score correction after every photo, a same-day-only session sidebar (no long-term history) with
 per-game delete, a round-by-round win tracker, and an optional post-match performance report
 (ring accuracy + which board quadrant a player favors). No custom computer vision — all scoring
-is done by sending the photo + a structured prompt to the Gemini API and parsing its JSON response.
+is done by sending the photo + a structured prompt to the Claude API and parsing its forced
+tool-call response. (Originally built on Gemini; migrated to Claude — see git history if you
+need the old Gemini-specific implementation details.)
 
 ## Commands
 
@@ -18,7 +20,7 @@ Backend (run from `backend/`):
 ```
 python3 -m venv venv && source venv/bin/activate   # first time only
 pip install -r requirements.txt                     # first time / after dep changes
-cp .env.example .env                                # then paste a real GEMINI_API_KEY into it
+cp .env.example .env                                # then paste a real ANTHROPIC_API_KEY into it
 uvicorn main:app --reload --port 8000
 ```
 Test the API directly at `http://localhost:8000/docs` (FastAPI's auto-generated Swagger UI)
@@ -45,25 +47,48 @@ broken import or JSX error without opening a browser.
 complexity clearly demands splitting — this was an explicit project constraint, not
 an accident.
 
-- `analyze_dartboard_photo()` is the only place that calls the Gemini API. It uses
-  `genai.Client()` (reads `GEMINI_API_KEY` from env) and
-  `client.models.generate_content(model=GEMINI_MODEL, contents=[...], config=types.GenerateContentConfig(...))`.
-  The image is passed as raw bytes via `types.Part.from_bytes()` — no manual base64 encoding
-  needed. `GEMINI_MODEL` is `"gemini-flash-latest"` (an alias that always resolves to the
-  current stable flash model) — deliberately *not* a dated model name like
-  `gemini-2.5-flash`, which was pinned before and went dead ("no longer available to new
-  users") even though it still appeared in `client.models.list()`. If Gemini calls start
-  404ing again, check whether the pinned alias itself has been deprecated upstream first,
-  before assuming it's a prompt or code bug.
-  The call passes `response_mime_type="application/json"` and `response_schema=ScoreResult`
-  (the pydantic model, passed directly) plus `temperature=0` — this forces genuinely valid,
-  deterministic JSON structurally, rather than asking nicely and regex-stripping markdown
-  fences afterward. `SCORE_PROMPT` has been tuned to: disambiguate single/double/triple
+- `analyze_dartboard_photo()` is the only place that calls the Claude API. It uses
+  `anthropic.Anthropic()` (reads `ANTHROPIC_API_KEY` from env) and
+  `client.messages.create(model=CLAUDE_MODEL, max_tokens=1536, output_config=SCORE_OUTPUT_CONFIG,
+  tools=[SCORE_TOOL], tool_choice={"type": "tool", "name": ...}, messages=[...])`. `CLAUDE_MODEL`
+  is `"claude-opus-4-8"`; `SCORE_OUTPUT_CONFIG = {"effort": "max"}` — the ceiling, since a bad
+  read means a wasted photo and a re-shoot. Extended/adaptive `thinking` is deliberately *not*
+  set: it was tested empirically (a forced `tool_choice` with `thinking={"type": "adaptive"}` on
+  a prompt engineered to need multi-step reasoning) and no thinking block was ever produced —
+  thinking does not actually activate alongside a forced tool_choice on this model, so adding it
+  here would be dead configuration, not a real quality lever. `effort` is the one lever that does
+  still apply under a forced tool_choice. The image is base64-encoded (`base64.standard_b64encode`)
+  and sent as an `image` content block alongside the text prompt — unlike Gemini's
+  `Part.from_bytes()`, Claude's Messages API takes images as base64 data URIs, not raw bytes.
+  There is no `response_schema`/structured-JSON-mode equivalent for a single flag on Claude;
+  instead, `SCORE_TOOL["input_schema"]` is `ScoreResult.model_json_schema()` (the pydantic model's
+  JSON schema, generated automatically — single source of truth, not hand-duplicated) and
+  `tool_choice` forces that exact tool to be called every time. The result is read from
+  `response.content`'s `tool_use` block's `.input` dict and validated via
+  `ScoreResult.model_validate()` (not `_json()`, since `.input` is already a parsed dict, not a
+  JSON string). Sampling params like `temperature` are intentionally omitted — Claude Opus 4.8
+  rejects non-default sampling parameters outright (400), unlike Gemini's `temperature=0`
+  determinism knob. `SCORE_PROMPT` has been tuned to: disambiguate single/double/triple
   rings, ignore background objects, read segment numbers directly (rotation/angle
-  independent) rather than assuming a fixed orientation, and never omit a genuinely visible
-  dart even under uncertainty (the analyze/confirm split downstream is what absorbs
-  uncertainty — see below). There is no "N darts minimum" gate; that used to exist and
+  independent), score by the dart's *tip* rather than its shaft/flight (which can visually lean
+  into a neighboring segment or ring even though the tip landed elsewhere), separate individual
+  tips when darts are clustered close together, use approximate ring-radius ratios (double ring
+  ~95-100% of the board radius, triple ring ~58-63%) as a calibration reference, and never omit a
+  genuinely visible dart even under uncertainty (the analyze/confirm split downstream is what
+  absorbs uncertainty — see below). There is no "N darts minimum" gate; that used to exist and
   blocked scoring on any normal 3-4 dart photo, it was removed.
+- **Per-dart confidence is a fresh-read-only field, not a persisted one.** `ScoreResult.darts` is
+  `list[AnalyzedDart]` — `AnalyzedDart(Dart)` adds a required `confidence: Literal["high",
+  "medium", "low"]` that Claude must self-report per dart (the prompt asks it to flag real
+  uncertainty honestly rather than default to "high", since the whole point is telling the human
+  reviewer which darts need a closer look before confirming). `Dart` itself (used everywhere else
+  — `RoundResult`, `ConfirmRequest`, `PlayerState`, and `get_round_darts()`'s reconstruction from
+  SQLite) has no `confidence` field, because `confirm_round()` only ever persists
+  segment/ring/score — there's nowhere for a confidence value to live once a turn is confirmed,
+  and it wouldn't mean anything after the human has already reviewed/corrected the dart anyway.
+  The frontend (`TurnScreen.jsx`) shows the badge only for the fresh AI reading and clears it the
+  moment the user edits that dart's segment or ring, since a corrected value no longer reflects
+  Claude's original certainty.
 - **Persistence is SQLite**, one file at `backend/history.db` (gitignored, auto-created by
   `init_db()` on import). Four tables: `sessions`, `players` (one row per session per slot,
   `slot` is the player's index — currently always 0 or 1), `darts` (one row per dart per
@@ -98,13 +123,13 @@ an accident.
   `MIN_ROUNDS`/`MAX_ROUNDS`/`DEFAULT_ROUNDS` in `utils.js` and reads the chosen count back off
   `game.rounds_per_match` (see `RoundTracker.jsx`, `TurnScreen.jsx`) rather than a constant.
   For each round, each player's turn: `POST /api/game/{session_id}/analyze/{slot}` sends a
-  photo to Gemini and returns a *suggested* score — this does NOT persist anything. The
+  photo to Claude and returns a *suggested* score — this does NOT persist anything. The
   frontend then lets the user manually correct the suggestion (segment/ring per dart,
   recomputing score client-side) before calling
   `POST /api/game/{session_id}/confirm/{slot}/{round_num}`, which is what actually writes to
   SQLite. This two-step analyze/confirm split is intentional: manual correction always happens
   before a score is locked in, so round/match winner computation never uses an uncorrected
-  Gemini guess.
+  Claude guess.
 - All round/winner state is derived, not stored redundantly: `build_round_summaries()` computes
   each round's per-player scores and round winner straight from `darts`/`turns`;
   `compute_rounds_won()` tallies non-tied round wins per player name; `compute_current_round()`
@@ -113,16 +138,31 @@ an accident.
   before declaring a match winner (majority of round wins; a tie in rounds-won is a tied match).
 - **Performance report** (`build_player_report()` / `MatchReport`): when a session was started
   with `with_report=True`, `load_session()` computes a per-player report once the match is
-  complete — total darts/score/average, a ring-type breakdown (single/double/triple/bull/miss
-  counts), and a favorite-quadrant stat. The quadrant mapping (`QUADRANT_SEGMENTS` /
-  `SEGMENT_TO_QUADRANT`) is a fixed lookup table, not anything derived from pixel position —
-  segments are already read off the board by printed number independent of photo rotation (see
-  `SCORE_PROMPT`), and a standard board's 20 segments (18° each) divide evenly into 4
-  compass quadrants of exactly 5 consecutive segments apiece in the board's standard clockwise
-  order starting at 20. There's no dart-level x/y coordinate anywhere in this app — the
-  quadrant a dart counts toward is entirely a function of its segment number. The frontend
-  mirrors this same segment→quadrant table in `utils.js` (`QUADRANT_SEGMENTS`) purely for
-  display labels — if the mapping ever changes, update both.
+  complete, built from that player's `rounds: list[RoundResult]` (not a flattened dart list —
+  `best_round` needs per-round scores, so `build_player_report(name, rounds)` flattens internally
+  rather than taking pre-flattened darts). Fields: total darts/score/average; `ring_breakdown`
+  (always all six ring types with a 0 count for any that never occurred — `RING_TYPES` is the
+  canonical key order, so two players' breakdowns line up for direct comparison instead of one
+  omitting keys the other has); `bullseye_count`; `favorite_segment`/`favorite_quadrant` (ties
+  broken arbitrarily by dict iteration order — a known, undisclosed limitation, not something
+  this pass fixed); `accuracy_rate` (% of darts that weren't `"missed"`); `favorite_ring` (the
+  most-hit *scoring* ring type, i.e. excluding misses — a proxy for aiming style: mostly singles
+  vs. going for triples); `best_round` (`BestRound{round, score}`, or `None` if the player somehow
+  has no rounds); and `style_summary`, a single deterministic sentence assembled by
+  `build_style_summary()` from `accuracy_rate` + `favorite_ring` + `favorite_quadrant` (template
+  strings over real computed numbers, not an LLM-generated summary — keeps the report's "insight"
+  line auditable and exactly as accurate as the underlying stats). The quadrant mapping
+  (`QUADRANT_SEGMENTS` / `SEGMENT_TO_QUADRANT` / `QUADRANT_LABELS`) is a fixed lookup table, not
+  anything derived from pixel position — segments are already read off the board by printed
+  number independent of photo rotation (see `SCORE_PROMPT`), and a standard board's 20 segments
+  (18° each) divide evenly into 4 compass quadrants of exactly 5 consecutive segments apiece in
+  the board's standard clockwise order starting at 20. There's no dart-level x/y coordinate
+  anywhere in this app — the quadrant a dart counts toward is entirely a function of its segment
+  number. The frontend mirrors `QUADRANT_SEGMENTS`/`QUADRANT_LABELS` in `utils.js` purely for
+  display labels — if the mapping ever changes, update both. `PerformanceReport.jsx` renders
+  `style_summary` as a highlighted callout above the per-player stat line, followed by the
+  accuracy rate, bullseye count (previously computed but never actually rendered — now fixed),
+  ring breakdown, favorite segment/quadrant, and best round.
 - `GET /api/game/{session_id}` and `GET /api/history` both read through `load_session()` /
   `list_history()` — there's no separate "history" data model, a finished session and a live
   in-progress session are the same row, just with `match_complete`/`winner`/`report` filled in
@@ -173,7 +213,7 @@ machine anymore). Key pieces:
 
 ## Key constraints from the project spec
 
-- The Gemini API key must only ever live in the backend's `.env` — never in frontend
+- The Anthropic API key must only ever live in the backend's `.env` — never in frontend
   code. CORS is wide open (`allow_origins=["*"]`) for local dev; tighten before any
   deployment.
 - Manual score correction in the UI is considered essential, not optional — vision
