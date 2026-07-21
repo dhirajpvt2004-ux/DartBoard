@@ -3,3 +3,5 @@ uvicorn[standard]
 anthropic
 python-multipart
 python-dotenv
+opencv-python-headless
+numpy

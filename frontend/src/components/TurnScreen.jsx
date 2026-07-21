@@ -46,10 +46,11 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
     setDarts((prev) =>
       prev.map((d, i) => {
         if (i !== index) return d;
-        // Clearing confidence here is deliberate: once the human has edited a dart, Claude's
-        // original certainty about it is no longer meaningful — the row now reflects a manual
-        // read, not the AI's.
-        const next = { ...d, [field]: value, confidence: undefined };
+        // Clearing confidence/near_boundary here is deliberate: once the human has edited a
+        // dart, Claude's original certainty (and the geometric near-boundary flag, which was
+        // computed from the AI's tip coordinates) is no longer meaningful — the row now
+        // reflects a manual read, not the AI's.
+        const next = { ...d, [field]: value, confidence: undefined, near_boundary: undefined };
         next.score = computeScore(next.segment, next.ring);
         return next;
       })
@@ -148,6 +149,14 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
                         title="Claude's confidence in this read — double-check low/medium darts against the photo"
                       >
                         {dart.confidence}
+                      </span>
+                    )}
+                    {dart.near_boundary && (
+                      <span
+                        className="boundary-badge"
+                        title="This tip's computed position sits close to a ring boundary — worth double-checking against the photo"
+                      >
+                        ⚠ boundary
                       </span>
                     )}
                   </td>
