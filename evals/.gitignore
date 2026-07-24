@@ -1,0 +1,5 @@
+# Real dartboard photos are your own captured data, not source — keep them out of git the
+# same way backend/history.db is gitignored. ground_truth.json (the labels) stays tracked.
+photos/**/*.jpg
+photos/**/*.jpeg
+photos/**/*.png

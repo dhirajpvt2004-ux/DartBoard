@@ -1,12 +1,24 @@
 import base64
+import logging
+import math
 import os
+import statistics
+from typing import Optional
 
 import anthropic
 from dotenv import load_dotenv
 
 import geometry
-from calibration import calibrate_board, resize_for_analysis
-from models import AnalyzedDart, LegacyScoreResult, ScoreResult, TipDetectionResult
+from calibration import (
+    TILT_WARNING_ASPECT_RATIO_THRESHOLD,
+    ZOOM_CROP_RADIUS_FRACTION,
+    calibrate_board,
+    crop_around_point,
+    resize_for_analysis,
+)
+from models import AnalyzedDart, LegacyScoreResult, ScoreResult, TipDetectionResult, ZoomedTip
+
+logger = logging.getLogger(__name__)
 
 # Loaded here (not just in main.py) so the Anthropic client below always sees
 # ANTHROPIC_API_KEY regardless of import order — main.py imports this module before
@@ -137,6 +149,40 @@ TIP_TOOL = {
     "input_schema": TipDetectionResult.model_json_schema(),
 }
 
+# How many independent zoom-crop calls are made per uncertain dart before taking the median —
+# odd number so there's always an unambiguous middle value, no tie-breaking needed. This is the
+# main cost/latency knob for the precision-refinement pass below: each call is cheap (a small
+# single-dart crop, not the full board), but it's still `ZOOM_ENSEMBLE_CALLS` extra round trips
+# per flagged dart. Turn it down (to 1, skipping ensembling entirely) if latency matters more
+# than squeezing out the last bit of coordinate noise for a given deployment.
+ZOOM_ENSEMBLE_CALLS = 3
+
+# If the ensemble's individual crop-local readings disagree by more than this many pixels (in
+# the fixed ZOOM_TARGET_SIZE crop frame, so comparable across photos regardless of original
+# resolution), the dart stays flagged near_boundary even if the median coordinate's recomputed
+# ring/segment lands cleanly away from any boundary — persistent disagreement after zooming in
+# is itself a signal the tip is genuinely hard to pin down, not something the median should paper
+# over silently.
+ZOOM_DISAGREEMENT_PX = 20.0
+
+ZOOM_TIP_PROMPT = """This is a zoomed-in crop of a dartboard photo, centered on one dart's tip
+that was already roughly located in an earlier pass over the full photo. Locate that SAME dart's
+tip as precisely as possible within this crop.
+
+If more than one dart tip is visible in this crop, report the one closest to the center of the
+image — that's the dart this crop was made for.
+
+tip_x, tip_y: precise pixel coordinates of that dart's metal tip within THIS cropped image,
+measured from the top-left corner of the crop (x increases rightward, y increases downward).
+
+Call the record_zoomed_tip tool with your answer."""
+
+ZOOM_TIP_TOOL = {
+    "name": "record_zoomed_tip",
+    "description": "Records the precise tip pixel coordinates of the one dart this zoomed crop was made for.",
+    "input_schema": ZoomedTip.model_json_schema(),
+}
+
 
 def _call_claude(prompt: str, tool: dict, image_bytes: bytes, content_type: str | None):
     image_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
@@ -174,29 +220,102 @@ def _analyze_dartboard_photo_legacy(image_bytes: bytes, content_type: str | None
     return ScoreResult(darts=darts, total_score=legacy_result.total_score)
 
 
+def _classify_tip(x: float, y: float, cal) -> tuple[str, int | str]:
+    ring = geometry.classify_ring(x, y, cal)
+    # Angle is meaningless at the bullseye — segment there is always "bullseye", not a numbered
+    # wedge, regardless of what classify_segment()'s angle math would return.
+    segment = "bullseye" if ring in ("inner_bull", "outer_bull") else geometry.classify_segment(x, y, cal)
+    return ring, segment
+
+
+def _refine_tip(
+    original_bytes: bytes, resized_x: float, resized_y: float, scale: float, cal
+) -> Optional[tuple[float, float, bool]]:
+    """Second, higher-detail look at one dart's tip — crops a small region of the ORIGINAL
+    (pre-resize) upload around the first pass's coordinate, upscales it, and asks Claude to
+    relocate the same tip within that crop `ZOOM_ENSEMBLE_CALLS` times, taking the median. This
+    is only worth the extra API calls for darts the first pass already flagged as uncertain (see
+    caller) — see calibration.crop_around_point()'s docstring for why a crop of the untouched
+    original recovers real detail rather than just re-asking the same question on the same image.
+
+    Returns (refined_x, refined_y, still_disagreeing) in the SAME resized-image coordinate space
+    as the rest of this module's geometry calls, or None if the crop/all zoom calls failed — the
+    caller should keep the pre-refinement coordinate in that case rather than fail the turn.
+    """
+    radius_orig = (cal.double_outer_r * ZOOM_CROP_RADIUS_FRACTION) / scale
+    crop_result = crop_around_point(original_bytes, resized_x / scale, resized_y / scale, radius_orig)
+    if crop_result is None:
+        logger.warning("_refine_tip: couldn't crop the original photo, keeping pre-refinement coordinate")
+        return None
+    crop_bytes, crop_left, crop_top, crop_scale = crop_result
+
+    samples = []
+    for _ in range(ZOOM_ENSEMBLE_CALLS):
+        try:
+            raw = _call_claude(ZOOM_TIP_PROMPT, ZOOM_TIP_TOOL, crop_bytes, "image/jpeg")
+            zoomed = ZoomedTip.model_validate(raw)
+            samples.append((zoomed.tip_x, zoomed.tip_y))
+        except Exception:
+            logger.warning("_refine_tip: one zoom-ensemble call failed, continuing with fewer samples", exc_info=True)
+    if not samples:
+        return None
+
+    median_x = statistics.median(s[0] for s in samples)
+    median_y = statistics.median(s[1] for s in samples)
+    spread_px = max(math.hypot(sx - median_x, sy - median_y) for sx, sy in samples)
+
+    refined_orig_x = crop_left + median_x / crop_scale
+    refined_orig_y = crop_top + median_y / crop_scale
+    return refined_orig_x * scale, refined_orig_y * scale, spread_px > ZOOM_DISAGREEMENT_PX
+
+
 def _analyze_dartboard_photo_geometric(image_bytes: bytes, content_type: str | None) -> ScoreResult:
-    # Resize once, up front, and use the resized bytes for BOTH calibration and the Claude
-    # call below — otherwise Claude's tip coordinates and our calibrated radii would be
-    # computed against different resolutions (see resize_for_analysis()'s docstring).
-    image_bytes = resize_for_analysis(image_bytes)
+    # Keep the untouched upload around for _refine_tip()'s crops — the resized copy below is
+    # what calibration and the first tip-detection pass use (they must agree with each other,
+    # see resize_for_analysis()'s docstring), but a refinement crop wants the original detail.
+    original_bytes = image_bytes
+    resized_bytes, scale = resize_for_analysis(image_bytes)
     content_type = "image/jpeg"
 
-    cal = calibrate_board(image_bytes)
+    cal = calibrate_board(resized_bytes)
     if cal is None:
         # Couldn't confidently resolve the ring pattern in this photo (bad lighting, motion
         # blur, heavy occlusion) — fall back rather than block scoring on this turn.
-        return _analyze_dartboard_photo_legacy(image_bytes, content_type)
+        return _analyze_dartboard_photo_legacy(resized_bytes, content_type)
 
-    raw = _call_claude(GEOMETRIC_SCORE_PROMPT, TIP_TOOL, image_bytes, content_type)
+    raw = _call_claude(GEOMETRIC_SCORE_PROMPT, TIP_TOOL, resized_bytes, content_type)
     tips = TipDetectionResult.model_validate(raw)
+
+    # Detection only (Plan.md Phase 2a-lite) — no perspective correction is attempted, this
+    # just tells the human the photo itself is a bad candidate for the geometric path's
+    # circle-based ring math before they spend time correcting a possibly-off read.
+    warnings = []
+    if cal.tilt_ratio < TILT_WARNING_ASPECT_RATIO_THRESHOLD:
+        warnings.append(
+            "This photo looks tilted relative to the board — for a more reliable read, "
+            "try taking the next photo straight-on."
+        )
 
     darts = []
     total_score = 0
     for tip in tips.darts:
-        ring = geometry.classify_ring(tip.tip_x, tip.tip_y, cal)
-        # Angle is meaningless at the bullseye — segment there is always "bullseye", not a
-        # numbered wedge, regardless of what classify_segment()'s angle math would return.
-        segment = "bullseye" if ring in ("inner_bull", "outer_bull") else geometry.classify_segment(tip.tip_x, tip.tip_y, cal)
+        tip_x, tip_y = tip.tip_x, tip.tip_y
+        ring, segment = _classify_tip(tip_x, tip_y, cal)
+        near_boundary = geometry.is_near_boundary(tip_x, tip_y, cal)
+        zoom_refined = False
+
+        # Either uncertainty signal — geometry-computed (near_boundary) or Claude's own
+        # self-reported confidence — earns a second, higher-detail look before being finalized.
+        # An unambiguous "high"-confidence tip nowhere near a boundary doesn't need it: the extra
+        # API calls should go where they can actually change the answer.
+        if near_boundary or tip.confidence != "high":
+            refined = _refine_tip(original_bytes, tip_x, tip_y, scale, cal)
+            if refined is not None:
+                tip_x, tip_y, still_disagreeing = refined
+                ring, segment = _classify_tip(tip_x, tip_y, cal)
+                near_boundary = geometry.is_near_boundary(tip_x, tip_y, cal) or still_disagreeing
+                zoom_refined = True
+
         score = geometry.compute_score(segment, ring)
         total_score += score
         darts.append(
@@ -205,12 +324,13 @@ def _analyze_dartboard_photo_geometric(image_bytes: bytes, content_type: str | N
                 ring=ring,
                 score=score,
                 confidence=tip.confidence,
-                tip_x=tip.tip_x,
-                tip_y=tip.tip_y,
-                near_boundary=geometry.is_near_boundary(tip.tip_x, tip.tip_y, cal),
+                tip_x=tip_x,
+                tip_y=tip_y,
+                near_boundary=near_boundary,
+                zoom_refined=zoom_refined,
             )
         )
-    return ScoreResult(darts=darts, total_score=total_score)
+    return ScoreResult(darts=darts, total_score=total_score, warnings=warnings)
 
 
 def analyze_dartboard_photo(image_bytes: bytes, content_type: str | None) -> ScoreResult:

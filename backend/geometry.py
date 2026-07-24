@@ -8,6 +8,14 @@ from models import BoardCalibration
 # into a single, or vice versa.
 NEAR_BOUNDARY_TOLERANCE = 0.03
 
+# A pure percentage shrinks below real coordinate noise for the two smallest-radius boundaries
+# (inner_bull_r/outer_bull_r): documented call-to-call tip noise is ~5-15px regardless of which
+# ring a tip lands near (the noise doesn't scale down just because the bull is small), but 3% of
+# a small bull radius can be under 2px — tighter than the noise itself, which silently
+# under-flags borderline bullseye hits at exactly the highest-value ring (inner_bull = 50 pts).
+# This floor guarantees the tolerance band is never narrower than the noise it exists to catch.
+NEAR_BOUNDARY_MIN_PX = 8.0
+
 # Clockwise segment order starting at top-dead-center (segment 20, straight up). Confirmed
 # against a real photo (see project memory) that segment reading — not just ring — was
 # actually the dominant error source: Claude's own segment guesses were wrong on 3 of 4
@@ -76,7 +84,7 @@ def is_near_boundary(x: float, y: float, cal: BoardCalibration) -> bool:
         cal.double_inner_r,
         cal.double_outer_r,
     ]
-    near_ring_boundary = any(abs(dist - b) <= b * NEAR_BOUNDARY_TOLERANCE for b in ring_boundaries)
+    near_ring_boundary = any(abs(dist - b) <= max(b * NEAR_BOUNDARY_TOLERANCE, NEAR_BOUNDARY_MIN_PX) for b in ring_boundaries)
     return near_ring_boundary or (dist > cal.outer_bull_r and _is_near_segment_boundary(x, y, cal))
 
 

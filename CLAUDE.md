@@ -35,8 +35,11 @@ before touching the frontend — fastest feedback loop for prompt/endpoint chang
 
 There is no backend test suite or linter configured. Sanity-check backend changes with:
 ```
-python3 -m py_compile models.py db.py scoring.py reports.py game.py main.py
+python3 -m py_compile models.py db.py scoring.py geometry.py calibration.py reports.py game.py main.py
 ```
+A separate accuracy eval harness lives at `evals/run_eval.py` (run from the repo root, not
+`backend/`) — see the Architecture section's `evals/` bullet. It's scaffolded but unpopulated
+until real photos + ground truth are added under `evals/photos/` and `evals/ground_truth.json`.
 
 Frontend (run from `frontend/`) is a Vite + React app, not a static file server:
 ```
@@ -188,6 +191,83 @@ module visibly outgrows a screenful of code, same standard used to decide the or
   against one real photo with known ground truth (not yet a systematic test set, not flipped to
   the default) — see `PLAN_geometric_scoring` (shared in chat, not checked into the repo) for the
   original plan, and the project memory for the real-photo findings that revised it.
+- **`calibrate_board()`'s `None`-return paths each log a `logger.warning()` with the specific
+  reason** (decode failure, too few ring contours, no bull disc resolved, radii out of expected
+  order, etc.) — reason-tagged rather than photo-id-tagged, since there's no stable photo
+  identifier outside a game session and the standalone `/api/score-dartboard` endpoint has none
+  at all. This turns "geometric mode's calibration is silently falling back to legacy" from a
+  guess into a countable-from-logs failure rate per reason (see `Plan.md`'s accuracy-improvement
+  plan, shared in chat, not checked into the repo).
+- **Tilt detection (not correction) via `BoardCalibration.tilt_ratio`.** `calibrate_board()` fits
+  an ellipse (`cv2.fitEllipse`) to the outer double-ring contour and records the minor/major axis
+  ratio as `tilt_ratio` (1.0 = reads as a perfect circle, i.e. camera square-on to the board;
+  lower = more perspective foreshortening). In `_analyze_dartboard_photo_geometric()`, if
+  `tilt_ratio` falls below `calibration.TILT_WARNING_ASPECT_RATIO_THRESHOLD` (provisional, not
+  yet tuned against real photos — same unvalidated status as the HSV thresholds), the returned
+  `ScoreResult.warnings` (a new plain `list[str]`, empty in legacy mode) gets a "this photo looks
+  tilted, try shooting straight-on" message, rendered in `TurnScreen.jsx` as a `.turn-warning`
+  banner. This is deliberately detection-only — `classify_ring()`/`classify_segment()` still
+  assume a true circle, so a flagged photo's ring/segment reads aren't corrected, just flagged for
+  the human same as `near_boundary`/`confidence` already are. Full perspective *correction*
+  (fitting the transform and rectifying tip coordinates before classification) was scoped but
+  deliberately not built — it requires `BoardCalibration` to carry a transform (today it's pure
+  scalars: `cx`/`cy` + six radii) and a center-finding rewrite (today's center is just the
+  midpoint of the double and triple ring's independently-fit `minEnclosingCircle` centers, which
+  is itself biased under real tilt, not a fix) — real engineering effort that should only be
+  spent once eval data (see below) shows the cheap warning isn't enough.
+  `TurnScreen.jsx` also now shows a small always-on capture-guidance hint (`.turn-capture-hint`)
+  near the file input, independent of any per-photo warning.
+- **`geometry.NEAR_BOUNDARY_MIN_PX` is an absolute-pixel floor under `NEAR_BOUNDARY_TOLERANCE`'s
+  percentage-of-radius design.** A pure percentage under-flags borderline hits on the two
+  smallest-radius boundaries (`inner_bull_r`/`outer_bull_r`): documented call-to-call tip noise is
+  ~5-15px regardless of which ring a tip lands near, but 3% of a small bull radius can be under
+  2px — tighter than the noise itself. `is_near_boundary()` now takes
+  `max(boundary_radius * NEAR_BOUNDARY_TOLERANCE, NEAR_BOUNDARY_MIN_PX)` per boundary, so the
+  tolerance band is never narrower than the noise it exists to catch, at exactly the ring worth
+  the most points (`inner_bull` = 50).
+- **Crop-and-zoom precision refinement (`scoring._refine_tip()`)** is a second Claude pass over
+  any dart the first pass flags uncertain — `near_boundary` (geometry-computed) or non-`"high"`
+  `confidence` (Claude's own self-report). Rather than re-asking the same question on the same
+  downscaled photo, `calibration.crop_around_point()` crops a small region of the **original,
+  pre-resize upload** around the first pass's coordinate (radius = a fraction,
+  `ZOOM_CROP_RADIUS_FRACTION`, of the calibrated double-ring radius — scales with however large
+  the board appears in a given photo's framing, not a fixed pixel constant) and upscales it to
+  `ZOOM_TARGET_SIZE`. This is what actually recovers precision: the first pass only ever sees the
+  photo downscaled to `MAX_DIMENSION`, so a crop of the untouched original has real extra detail
+  to offer, not just a bigger-looking copy of the same information. Claude is asked to relocate
+  the same tip within that crop `ZOOM_ENSEMBLE_CALLS` times (default 3, odd so a median is always
+  unambiguous) via `ZOOM_TIP_PROMPT`/`ZOOM_TIP_TOOL`/`ZoomedTip` (a minimal single-dart,
+  crop-local schema — no confidence/segment, since this call exists purely to sharpen a
+  coordinate, not re-judge anything else); the median of however many calls succeed is mapped
+  back through the crop's offset/scale and the original resize's `scale` into the same
+  resized-image coordinate space `classify_ring()`/`classify_segment()` already operate in, and
+  ring/segment/score are recomputed from the refined coordinate. If the ensemble's individual
+  readings disagree by more than `ZOOM_DISAGREEMENT_PX` (measured in the crop's own fixed pixel
+  frame, so comparable across photos of any original resolution), the dart stays flagged
+  `near_boundary` regardless of what the recomputed ring/segment says — persistent disagreement
+  after zooming in is itself a signal worth surfacing, not something a median should paper over.
+  `AnalyzedDart.zoom_refined` marks whether a dart went through this pass (transient/debug field,
+  same never-persisted status as `tip_x`/`tip_y`). **Cost:** this is `ZOOM_ENSEMBLE_CALLS` extra
+  Claude calls per uncertain dart, only in `SCORING_MODE=geometric` — an unambiguous high-
+  confidence dart nowhere near a boundary costs nothing extra; a turn where most darts are
+  borderline could cost several times its baseline API spend. `evals/run_eval.py`'s docstring
+  flags this cost note for anyone running it repeatedly against a real photo set.
+- **`evals/` is a scaffolded (not yet populated) accuracy eval harness** for comparing legacy vs.
+  geometric scoring against hand-labeled ground truth — `evals/ground_truth.json` (currently
+  empty `typical`/`stress` bucket lists — see `Plan.md` for why real photos are split this way:
+  `typical` for deciding the eventual default, `stress` for validating fixes against deliberately
+  tilted/cluttered photos) plus `evals/run_eval.py`, which calls `scoring.py`'s internal
+  `_analyze_dartboard_photo_legacy`/`_analyze_dartboard_photo_geometric` directly against every
+  listed photo and reports, per bucket: ring/segment/full match rate (aggregate and per ring
+  type), tip-localization pixel error where ground truth includes `tip_x`/`tip_y`, each mode's
+  uncertainty-flag precision/recall against actual mismatches, and geometric mode's
+  fallback-to-legacy rate. Photo-to-ground-truth dart matching falls back to a
+  descending-score pairing when tip coordinates aren't available on both sides — a known,
+  documented scaffold limitation (see the function's docstring), not something to trust as exact
+  once real data is in place. `evals/photos/{typical,stress}/` are gitignored (real captured
+  photos, not source, same treatment as `backend/history.db`); `run_eval.py` and
+  `ground_truth.json` itself are tracked. Running it with zero ground-truth entries (the current
+  state) just reports that plainly rather than fabricating a result.
 - **Persistence is SQLite**, one file at `backend/history.db` (gitignored, auto-created by
   `init_db()` on import). Four tables: `sessions`, `players` (one row per session per slot,
   `slot` is the player's index — currently always 0 or 1), `darts` (one row per dart per

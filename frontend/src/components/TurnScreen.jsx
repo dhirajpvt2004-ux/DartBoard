@@ -9,6 +9,7 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
   const [analyzing, setAnalyzing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [status, setStatus] = useState("");
+  const [warnings, setWarnings] = useState([]);
 
   function handleFileChange(e) {
     const selected = e.target.files[0];
@@ -17,11 +18,13 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
     setPreviewUrl(URL.createObjectURL(selected));
     setDarts(null);
     setStatus("");
+    setWarnings([]);
   }
 
   async function handleAnalyze() {
     setAnalyzing(true);
     setStatus("Reading the board…");
+    setWarnings([]);
     try {
       const result = await analyzeTurn(sessionId, slot, file);
       if (result.error) {
@@ -29,6 +32,7 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
         return;
       }
       setDarts(result.darts.map((d) => ({ ...d, score: computeScore(d.segment, d.ring) })));
+      setWarnings(result.warnings || []);
       setStatus("Check the darts below and correct anything that looks wrong.");
     } catch (err) {
       setStatus("Couldn't reach the backend. Is it running? You can also enter the scores manually below.");
@@ -90,6 +94,10 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
       </div>
 
       <input type="file" accept="image/*" capture="environment" onChange={handleFileChange} />
+      <p className="turn-capture-hint">
+        For the most reliable read: shoot straight-on from a consistent distance, with the
+        board roughly level in frame — angled or tilted photos are more likely to misread.
+      </p>
 
       {previewUrl && <img className="turn-preview" src={previewUrl} alt="Dartboard photo preview" />}
 
@@ -107,6 +115,12 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
       )}
 
       {status && <p className="turn-status">{status}</p>}
+
+      {warnings.map((w, i) => (
+        <p key={i} className="turn-warning">
+          ⚠ {w}
+        </p>
+      ))}
 
       {darts && (
         <div className="darts-editor">

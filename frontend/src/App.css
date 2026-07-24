@@ -516,6 +516,22 @@
   margin: 0.75rem 0;
 }
 
+.turn-capture-hint {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  margin: 0.4rem 0 0.9rem;
+}
+
+.turn-warning {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #b45309;
+  background: color-mix(in srgb, #b45309 15%, transparent);
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  margin: 0.5rem 0;
+}
+
 .turn-actions {
   display: flex;
   flex-direction: column;

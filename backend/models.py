@@ -1,6 +1,6 @@
 from typing import Literal, Optional
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 MIN_PLAYERS = 2
 MAX_PLAYERS = 2
@@ -30,11 +30,21 @@ class AnalyzedDart(Dart):
     # boundary-straddling tip is exactly the case where a small coordinate error flips
     # triple/double vs. single. Only ever set in geometric mode.
     near_boundary: Optional[bool] = None
+    # True if this dart's tip coordinate went through the crop-and-zoom precision refinement
+    # pass (see scoring.py's _refine_tip()) — i.e. the first-pass reading was uncertain enough
+    # (near_boundary or non-"high" confidence) to warrant a second, higher-detail look. Debug/
+    # transparency only, same transient status as tip_x/tip_y — never persisted.
+    zoom_refined: Optional[bool] = None
 
 
 class ScoreResult(BaseModel):
     darts: list[AnalyzedDart]
     total_score: int
+    # Photo-level (not per-dart) advisories — currently only the geometric path's tilt check
+    # populates this (see scoring.py), legacy mode always returns it empty. Kept as a general
+    # string list rather than a dedicated bool field since it's meant for direct display in the
+    # UI, and future photo-level checks (e.g. a rotation warning) can append to the same list.
+    warnings: list[str] = Field(default_factory=list)
 
 
 class LegacyAnalyzedDart(Dart):
@@ -66,6 +76,14 @@ class TipDetectionResult(BaseModel):
     darts: list[DetectedTip]
 
 
+class ZoomedTip(BaseModel):
+    # Single-dart, crop-local precision follow-up to DetectedTip — see scoring.py's
+    # ZOOM_TIP_PROMPT. No confidence/segment field: this call exists purely to sharpen a
+    # coordinate the first pass already flagged as uncertain, not to re-judge anything else.
+    tip_x: float
+    tip_y: float
+
+
 class BoardCalibration(BaseModel):
     cx: float
     cy: float
@@ -75,6 +93,10 @@ class BoardCalibration(BaseModel):
     triple_outer_r: float
     double_inner_r: float
     double_outer_r: float
+    # Minor/major axis ratio of an ellipse fit to the outer ring contour — 1.0 is a perfect
+    # circle (camera square-on), lower means more perspective tilt. Detection only, not
+    # correction — see calibration.py's TILT_WARNING_ASPECT_RATIO_THRESHOLD.
+    tilt_ratio: float = 1.0
 
 
 class WinnerInfo(BaseModel):
