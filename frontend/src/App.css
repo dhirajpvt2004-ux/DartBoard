@@ -495,13 +495,6 @@
   margin-bottom: 0.5rem;
 }
 
-.turn-card input[type="file"] {
-  display: block;
-  width: 100%;
-  margin-bottom: 1rem;
-  font-size: 0.85rem;
-}
-
 .turn-preview {
   width: 100%;
   border-radius: 8px;
