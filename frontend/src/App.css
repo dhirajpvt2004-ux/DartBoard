@@ -522,6 +522,21 @@
   margin: 0.4rem 0 0.9rem;
 }
 
+.turn-photo-actions {
+  display: flex;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.turn-photo-actions .btn {
+  flex: 1;
+  min-width: 140px;
+}
+
+.turn-file-input-hidden {
+  display: none;
+}
+
 .turn-warning {
   font-size: 0.85rem;
   font-weight: 600;

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RING_OPTIONS, SEGMENT_OPTIONS, computeScore } from "../utils";
 import { analyzeTurn, confirmTurn } from "../api";
 
@@ -10,6 +10,8 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
   const [confirming, setConfirming] = useState(false);
   const [status, setStatus] = useState("");
   const [warnings, setWarnings] = useState([]);
+  const cameraInputRef = useRef(null);
+  const galleryInputRef = useRef(null);
 
   function handleFileChange(e) {
     const selected = e.target.files[0];
@@ -93,7 +95,26 @@ export default function TurnScreen({ sessionId, slot, round, roundsPerMatch, pla
         <h2>{playerName}&rsquo;s Throw</h2>
       </div>
 
-      <input type="file" accept="image/*" capture="environment" onChange={handleFileChange} />
+      <div className="turn-photo-actions">
+        <button type="button" className="btn btn-secondary" onClick={() => cameraInputRef.current?.click()}>
+          📷 Take Photo
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={() => galleryInputRef.current?.click()}>
+          🖼️ Choose from Gallery
+        </button>
+      </div>
+      {/* capture="environment" is what forces mobile browsers straight into the camera app,
+          skipping their native "Camera / Photo Library" chooser — kept only on this input so
+          the gallery button below still opens that chooser instead of the camera. */}
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handleFileChange}
+        className="turn-file-input-hidden"
+      />
+      <input ref={galleryInputRef} type="file" accept="image/*" onChange={handleFileChange} className="turn-file-input-hidden" />
       <p className="turn-capture-hint">
         For the most reliable read: shoot straight-on from a consistent distance, with the
         board roughly level in frame — angled or tilted photos are more likely to misread.
