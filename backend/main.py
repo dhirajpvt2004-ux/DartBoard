@@ -1,13 +1,23 @@
+import logging
 import uuid
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from db import confirm_round, create_session, delete_session, init_db, purge_stale_sessions
 from game import get_game_or_404, list_history, load_session, validate_round_or_400, validate_slot_or_400
 from models import ConfirmRequest, StartGameRequest
-from scoring import analyze_dartboard_photo
+from scoring import MODE_COUNTS, analyze_dartboard_photo
+
+# Every logger.warning() in calibration.py/scoring.py fell through to Python's
+# logging.lastResort handler before this — visible in the uvicorn console but
+# unpersisted and uncountable. Plan.md Phase 0.1.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -31,7 +41,13 @@ async def score_dartboard(file: UploadFile = File(...)):
         image_bytes = await file.read()
         return analyze_dartboard_photo(image_bytes, file.content_type)
     except Exception as e:
-        return {"error": f"Couldn't read the board: {str(e)}"}
+        logger.error("score_dartboard: failed to analyze photo", exc_info=True)
+        raise HTTPException(status_code=502, detail=f"Couldn't read the board: {e}")
+
+
+@app.get("/api/debug/scoring-stats")
+async def scoring_stats():
+    return dict(MODE_COUNTS)
 
 
 @app.post("/api/game/start")
@@ -50,7 +66,8 @@ async def analyze_turn(session_id: str, slot: int, file: UploadFile = File(...))
         image_bytes = await file.read()
         return analyze_dartboard_photo(image_bytes, file.content_type)
     except Exception as e:
-        return {"error": f"Couldn't read the board: {str(e)}"}
+        logger.error("analyze_turn: failed to analyze photo", exc_info=True)
+        raise HTTPException(status_code=502, detail=f"Couldn't read the board: {e}")
 
 
 @app.post("/api/game/{session_id}/confirm/{slot}/{round_num}")

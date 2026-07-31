@@ -1,4 +1,15 @@
 {
-  "typical": [],
+  "typical": [
+    {
+      "photo": "photos/typical/photo1.jpg",
+      "darts": [
+        {"segment": 12, "ring": "triple", "tip_x": 478, "tip_y": 763},
+        {"segment": 18, "ring": "single", "tip_x": 718, "tip_y": 785},
+        {"segment": "bullseye", "ring": "inner_bull", "tip_x": 605, "tip_y": 918},
+        {"segment": 8, "ring": "triple", "tip_x": 414, "tip_y": 972},
+        {"segment": 2, "ring": "single", "tip_x": 808, "tip_y": 1163}
+      ]
+    }
+  ],
   "stress": []
 }

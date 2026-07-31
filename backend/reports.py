@@ -2,11 +2,17 @@ from typing import Optional
 
 from models import BestRound, PlayerReport, RoundResult
 
-# Segments are read off the board by printed number, independent of photo rotation
-# (see scoring.SCORE_PROMPT), so a segment's board quadrant is a fixed lookup rather than
-# anything derived from pixel position — a standard board has 20 segments of 18°
-# each, and 90° / 18° = 5, so each compass quadrant is exactly 5 consecutive
-# segments in the board's standard clockwise order starting at 20.
+# The quadrant a segment belongs to is a fixed lookup table — a standard board has
+# 20 segments of 18° each, and 90° / 18° = 5, so each compass quadrant is exactly 5
+# consecutive segments in the board's standard clockwise order starting at 20. In
+# legacy mode the segment number itself comes from Claude reading the printed digit
+# (see scoring.SCORE_PROMPT), independent of photo rotation. In geometric mode
+# (SCORING_MODE=geometric) the segment number is computed from
+# atan2(tip - center) + cal.rotation_offset (see geometry.classify_segment(),
+# boardref.derive_calibration()) — a per-photo value measured from the board's own reference
+# points, not a fixed assumption — so the quadrant report there is downstream of that
+# per-photo rotation measurement rather than independent of photo rotation the way it is
+# under legacy.
 QUADRANT_SEGMENTS = {
     "NE": [20, 1, 18, 4, 13],
     "SE": [6, 10, 15, 2, 17],
@@ -63,6 +69,11 @@ def build_player_report(name: str, rounds: list[RoundResult]) -> PlayerReport:
 
     for dart in darts:
         ring_breakdown[dart.ring] = ring_breakdown.get(dart.ring, 0) + 1
+        if dart.ring == "missed":
+            # Plan.md Phase 1.9 — a miss still carries a segment number (whichever
+            # wedge it landed just outside of), but it never scored there, so it
+            # shouldn't vote for a favorite segment/quadrant.
+            continue
         try:
             segment = int(dart.segment)
         except (TypeError, ValueError):

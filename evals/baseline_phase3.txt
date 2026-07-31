@@ -1,0 +1,73 @@
+Live eval run — Phase 3 of plan_dartsight.md (Claude-supplied board calibration via
+boardref.py, replacing calibration.py's deleted HSV/contour detection).
+
+Board ratios used (backend/boardref.py), from the user's ruler measurement of the physical
+TD500 board on 2026-07-31:
+  DOUBLE_INNER_RATIO = 158/167 = 0.9461
+  TRIPLE_OUTER_RATIO = 105/167 = 0.6287
+  TRIPLE_INNER_RATIO =  96/167 = 0.5749
+  OUTER_BULL_RATIO   =  18/167 = 0.1078
+  INNER_BULL_RATIO   =   7/167 = 0.0419
+  LABEL_R_RATIO = 1.173 (photo-pixel-derived, not ruler-measured — see boardref.py's comment)
+
+Sanity-tested against hand-measured board reference points (bull + 4 labels) from
+evals/photos/typical/photo1.jpg BEFORE spending live API calls:
+  - Caught and fixed a real bug: the cross-axis rotation-consistency check used
+    abs(_signed_delta(angle, angle_20) - target) which is wrong whenever the wrapped delta and
+    the target land on opposite sides of the -180/180 seam (produced a nonsense "359.4°
+    deviation" for a clearly-consistent label layout). Fixed with a proper
+    _angular_distance(a, b) = abs((a - b + 180) % 360 - 180) that handles the wrap correctly
+    regardless of input range.
+  - Verified the ruler-based triple-ring radii against a DIRECT pixel measurement of the
+    actual triple-ring band in the photo (cropped a strip through the top wedge and read off
+    the band edges): measured ~20-25px wide, matching what the ruler ratios predict (~19px).
+    The deleted HSV calibration had measured that same band at 65px wide on this exact photo —
+    a wrong-contour detection error that never tripped its own "approximated" fallback
+    warning. This is a real, direct confirmation that Phase 3's ruler-based approach is more
+    accurate than the HSV approach it replaced, not just simpler.
+  - This process also caught that two ground-truth darts (labeled "12/triple" and "8/triple")
+    had hand-labeled tip_x/tip_y a few pixels off from the true entry point — re-cropped and
+    re-measured both directly against the image before trusting the "wrong ring" result. Dart
+    "8"'s coordinate was clearly wrong (updated 348,968 -> 414,972, tip visibly sitting on the
+    red triple band once corrected); dart "12" stayed ambiguous even after re-inspection —
+    both readings put it within about 4-10px of the triple/single boundary depending on which
+    calibration's radius is used, which is itself the app's designed-for case (this is why
+    near_boundary flagging + mandatory manual correction exist), not a code defect.
+
+=== Live eval result ===
+
+  [legacy]
+    darts graded: 5 (missed: 0, phantom: 0)
+    ring match: 2/5 (40%)   segment match: 1/5 (20%)   full match: 1/5 (20%)
+    uncertainty-flag quality: precision=80% recall=100%
+  [geometric]
+    darts graded: 5 (missed: 0, phantom: 0)
+    ring match: 3/5 (60%)   segment match: 5/5 (100%)   full match: 3/5 (60%)
+    tip-localization error: mean 19.1px over 5 annotated darts
+    uncertainty-flag quality: precision=33% recall=50%
+    fallback-to-legacy rate: 0/1 photos (fallback path no longer exists post-Phase-3; this
+      metric is now always 0 by construction, not a meaningful signal going forward)
+
+=== Interpretation ===
+
+- Segment match held at 100% (5/5) for a THIRD independent live run, across three different
+  calibration mechanisms in this session alone (HSV+ROTATION_OFFSET=0 [broken], HSV+
+  ROTATION_OFFSET=-9.0 [Phase 1.1 fix], and now boardref.py's Claude-reported-labels +
+  ROTATION_OFFSET=-9.0 [Phase 3]). The rotation fix is solid and calibration-mechanism-
+  independent, as expected — it corrects geometry.py's math, not anything about how the
+  calibration itself is obtained.
+- inner_bull ring match dropped to 0/1 this run (previously 1/1 in both Phase 0-2 runs) — a
+  new, real finding from Phase 3, not a regression from carelessness. INNER_BULL_RATIO * a
+  typical double_outer_r produces a much smaller inner_bull_r (~15-18px in this photo) than
+  the old HSV fallback (outer_bull_r * 0.5 ~= 26px) ever did, since the old value was ITSELF
+  an approximation (see the HSV-vs-direct-measurement finding above — inner_bull_r was NEVER
+  successfully detected by HSV on this photo, only ever the outer_bull_r*0.5 fallback). A
+  smaller true radius means normal bull_x/bull_y and tip-coordinate noise (~5-15px, documented
+  elsewhere in this codebase) is now large relative to the boundary, and this dart's flag
+  didn't fire (near_boundary stayed False) even though the call was wrong — recall dropped to
+  50% this run. This needs watching across more photos before concluding anything further;
+  geometry.NEAR_BOUNDARY_MIN_PX (currently 8.0px) may need raising specifically for the bull
+  rings now that their true radius is confirmed smaller than previously assumed, but that's a
+  one-photo signal, not yet a decision.
+- Legacy mode's numbers (40%/20%/20%) are consistent with prior runs in this session — geometric
+  mode remains dramatically more reliable on segment classification specifically.

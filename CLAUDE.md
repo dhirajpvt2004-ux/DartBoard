@@ -76,10 +76,15 @@ module visibly outgrows a screenful of code, same standard used to decide the or
   `analyze_dartboard_photo()`. See below for what's tuned here and why, and for the
   `SCORING_MODE=legacy|geometric` split.
 - `geometry.py` — pure math, no image/API/DB dependency: `classify_ring()` (ring is a function
-  of distance-from-center only), `compute_score()`, `is_near_boundary()`. See geometric scoring
+  of distance-from-center only), `classify_segment()`, `compute_score()`, `is_near_boundary()`.
+  See geometric scoring below.
+- `calibration.py` — image-prep utilities used by the geometric scoring path:
+  `resize_for_analysis()`, `crop_around_point()`. No longer contains any OpenCV ring detection
+  (that was `calibrate_board()`, deleted — see `boardref.py` and the geometric scoring section
+  below).
+- `boardref.py` — derives a `BoardCalibration` (center, rotation, all six ring radii) from
+  Claude-reported board reference points instead of computer vision. See geometric scoring
   below.
-- `calibration.py` — `calibrate_board()`, OpenCV (classical, non-ML) HSV ring-color detection
-  used only by the geometric scoring path. See below.
 - `reports.py` — everything behind the post-match performance report: `QUADRANT_SEGMENTS` /
   `SEGMENT_TO_QUADRANT` / `QUADRANT_LABELS` / `RING_TYPES` / `RING_STYLE_LABELS`,
   `build_style_summary()`, `build_player_report()`.
@@ -139,44 +144,76 @@ module visibly outgrows a screenful of code, same standard used to decide the or
   an alternative to asking Claude to judge ring *and segment* placement directly. Both ring
   (distance from center) and segment (angle from center) are pure geometry once a tip's pixel
   coordinates are known, so both are computed deterministically instead of judged — Claude is
-  asked only to locate each tip, which tested as the one thing it's actually reliable at (see
-  below). In this mode: (1) `resize_for_analysis()` downscales the photo to ≤1568px on the long
-  edge *before* anything else and both calibration and the Claude call run on those same resized
-  bytes — this is load-bearing, not cosmetic: the Anthropic API resizes large images internally
-  before its vision processing, so a tip coordinate Claude reports is relative to whatever
-  resolution it actually saw, not the original file; computing calibration against the original
-  full-resolution image while Claude's coordinates referred to a smaller internal copy silently
-  produced nonsense (every tip landing in "missed") until this was caught against a real photo.
-  (2) `calibration.calibrate_board()` runs HSV red/green ring-color detection (classical OpenCV —
-  `cv2.inRange`/`findContours`/`minEnclosingCircle`, no training/model/dataset, so this doesn't
-  violate the "no custom CV model" constraint below) fresh on *every* photo — no baseline
-  empty-board capture, no stored per-session state. Real photos have background clutter (wall
-  decor, dart flights — bright orange plastic falls inside the red HSV range too) that produces
-  many small noise contours alongside the 3 real ring shapes; naively picking "the 3 smallest
-  contours by radius" picks noise instead of the real bull disc. The actual approach: the double
-  and triple ring outer boundaries are unmistakable as the two *largest* contours with a hole
-  (their inner boundary) — establish board center from those two first, then find the bull disc
-  as whichever remaining contour sits closest to that center, and take a ring boundary's
-  hole-radius as the *largest* child contour, not just the first one (dart-flight noise
-  fragments can appear as smaller sibling holes). Returns `None` if it can't confidently resolve
-  the pattern — that turn silently falls back to the legacy full-judgment path rather than
-  blocking scoring. (3) Claude is asked via `GEOMETRIC_SCORE_PROMPT`/`TIP_TOOL` for only
-  `tip_x`/`tip_y` + confidence — no segment, no ring. `geometry.classify_ring()` computes ring;
-  `geometry.classify_segment()` computes segment via `SEGMENT_ORDER` (clockwise from 20 at top)
-  and a `ROTATION_OFFSET` currently fixed at 0° (assumes a reasonably upright, non-tilted photo
-  — not yet tested against a rotated one). **This is a reversal of the original plan's core
-  assumption** ("segment reading is Claude's strength, keep it as Claude's job") — tested against
-  a real photo with known ground truth and found to be wrong: Claude's own segment guesses were
-  wrong on 3 of 4 non-bullseye darts, while angle-based classification using the SAME
-  Claude-reported tip coordinates got all 4 right. (4) `geometry.is_near_boundary()` flags a tip
-  within `NEAR_BOUNDARY_TOLERANCE` (3%) of a *ring* boundary radius, OR within
+  asked only to locate each tip (plus a handful of board reference points, see below), which
+  tested as the one thing it's actually reliable at. `resize_for_analysis()` downscales the
+  photo to ≤1568px on the long edge *before* anything else and both calibration and the Claude
+  call run on those same resized bytes — this is load-bearing, not cosmetic: the Anthropic API
+  resizes large images internally before its vision processing, so a tip coordinate Claude
+  reports is relative to whatever resolution it actually saw, not the original file.
+- **Board calibration comes from Claude-reported reference points (`boardref.py`), not
+  per-photo computer vision.** An earlier version of this (`plan_dartsight.md` Phases 0-2, see
+  project memory) ran classical OpenCV HSV/contour ring-color detection
+  (`calibration.calibrate_board()`) fresh on every photo to find the double/triple ring
+  boundaries and bull center. That code has been deleted (Phase 3) — it had seven `return None`
+  failure paths, three silent radius fallbacks, and (caught directly against this project's own
+  test photo, see `evals/baseline_phase3.txt`) a wrong-contour detection bug that measured the
+  triple ring's band width at 65px when a direct pixel measurement of the same photo showed it
+  was actually ~20-25px wide, without ever tripping its own fallback-detection warning. In its
+  place: `GEOMETRIC_SCORE_PROMPT` asks Claude for `bull_x`/`bull_y` (the bullseye's center) plus
+  the pixel centers of four printed labels — `label_20`, `label_6`, `label_3`, `label_11` — in
+  the *same* call that already returns dart tips (`models.BoardReference`/`BoardAndTips`,
+  `BOARD_AND_TIPS_TOOL`), so this costs zero additional API calls. `boardref.derive_calibration()`
+  turns these into a full `BoardCalibration`: **center** = the bull coordinate directly (no
+  averaged-circle bias, unlike the deleted code's `(double_x+triple_x)/2` midpoint, which was
+  itself biased the same direction under real tilt); **rotation** = measured from where
+  `label_20` actually sits relative to the bull (`ROTATION_OFFSET` is no longer a module
+  constant — `geometry.classify_segment()`/`_is_near_segment_boundary()` now read
+  `cal.rotation_offset` per photo, folding in the Phase 1.1 half-wedge correction via
+  `geometry.HALF_WEDGE_OFFSET = -9.0` on top of the measured angle) — this is the real
+  generalization Phase 3 provides: earlier code implicitly assumed segment 20 sits straight up
+  in every photo, this measures it instead, so a rotated photo is handled correctly rather than
+  assumed away; **scale** = the mean bull-to-label distance across all four labels
+  (`label_r`), converted to `double_outer_r` via `LABEL_R_RATIO`; the other five radii
+  (`double_inner_r`/`triple_outer_r`/`triple_inner_r`/`outer_bull_r`/`inner_bull_r`) are each
+  `double_outer_r * <ratio>`. Five of those six ratios were measured by hand with a ruler
+  against the physical TD500 board this app is tested against (2026-07-31, see `boardref.py`'s
+  top comment and project memory for the raw mm measurements and the reasoning for not
+  substituting regulation-board constants); `LABEL_R_RATIO` alone is derived from this project's
+  one real test photo's own pixel geometry instead (a ratio of two radii on the same photo is
+  scale-independent, so it needed no physical measurement) — flagged in `boardref.py` as
+  comparatively less certain than the ruler-measured five, worth revisiting with an actual ruler
+  reading if segment classification ever looks systematically off near the number ring.
+  **`derive_calibration()` never returns `None`** — unlike the deleted HSV code, there's no
+  detection step that can fail; instead a cross-axis consistency check (label_20/label_6/
+  label_3/label_11 should sit ~90°/180°/270° apart — `ROTATION_CONSISTENCY_TOLERANCE_DEGREES =
+  8.0`) records `"rotation_consistency"` in `BoardCalibration.approximated` when it doesn't,
+  which (same as the deleted code's `approximated` list, see below) forces `near_boundary=True`
+  on every dart in the turn and adds a "this photo's board reference points look inconsistent"
+  warning, rather than blocking scoring or falling back to legacy — **the fallback-to-legacy
+  path for geometric mode no longer exists at all.**
+- `geometry.classify_ring()` computes ring from `cal`'s radii; `geometry.classify_segment()`
+  computes segment via `SEGMENT_ORDER` (clockwise from 20 at top) and `cal.rotation_offset`
+  (see above — folds in `HALF_WEDGE_OFFSET = -9.0`, `plan_dartsight.md` Phase 1.1: segment 20's
+  wedge is *centered* on top-dead-center, spanning -9° to +9° of wherever `label_20` actually
+  measured, not [0°, 18°) from an assumed-upright top-dead-center; a missing half-wedge
+  correction silently misclassifies any tip in the counter-clockwise half of its true wedge as
+  the neighboring segment). Verified directly against this photo's hand-labeled ground truth
+  (`evals/ground_truth.json`) across three independent live-API runs spanning three different
+  calibration mechanisms this project has used (uncorrected HSV, corrected HSV, and now
+  Claude-reported labels via `boardref.py`) — segment match held at 100% (5/5) every time,
+  strong evidence the fix is real and calibration-mechanism-independent, since it corrects
+  `geometry.py`'s math, not how the calibration itself is obtained. **This whole approach is a
+  reversal of the original plan's core assumption** ("segment reading is Claude's strength,
+  keep it as Claude's job") — tested against a real photo with known ground truth and found to
+  be wrong: Claude's own segment guesses were wrong on 3 of 4 non-bullseye darts, while
+  angle-based classification using the SAME Claude-reported tip coordinates got all 4 right.
+  `geometry.is_near_boundary()` flags a tip within `NEAR_BOUNDARY_TOLERANCE` (3%, floored by
+  `NEAR_BOUNDARY_MIN_PX`) of a *ring* boundary radius, OR within
   `SEGMENT_BOUNDARY_TOLERANCE_DEGREES` (3°) of a *segment* wedge boundary — both cases are where
   small tip-coordinate noise (real call-to-call variance is ~5-15px) can flip the computed
-  result, confirmed against the same real photo: 3 of 4 non-bullseye darts sat within 0.3-2.4° of
-  a wedge line, genuinely borderline throws, not a bug — flagged for review rather than silently
-  trusted either way. This is deliberately a second, code-computed signal, independent of
-  Claude's self-reported `confidence`. Surfaced in `TurnScreen.jsx` as a small "⚠ boundary" badge
-  next to the confidence badge, cleared on manual edit same as confidence.
+  result. This is deliberately a second, code-computed signal, independent of Claude's
+  self-reported `confidence`. Surfaced in `TurnScreen.jsx` as a small "⚠ boundary" badge next to
+  the confidence badge, cleared on manual edit same as confidence.
   **`AnalyzedDart.tip_x`/`tip_y`/`near_boundary` are transient, in-request-only fields, same as
   `confidence`** — never persisted (`Dart`, used everywhere after `confirm_round()`, has none of
   them), and NOT the same thing as the "no dart-level x/y coordinate anywhere in this app" line
@@ -187,36 +224,24 @@ module visibly outgrows a screenful of code, same standard used to decide the or
   from the field-set that includes `tip_x`/`tip_y`, Claude would see them as fillable properties
   and volunteer coordinate guesses even under the legacy prompt, which never asks it to reason
   about pixels at all (this actually happened during initial testing — caught via a live API
-  smoke test comparing legacy-mode output before/after adding the tip fields). Validated once
-  against one real photo with known ground truth (not yet a systematic test set, not flipped to
-  the default) — see `PLAN_geometric_scoring` (shared in chat, not checked into the repo) for the
-  original plan, and the project memory for the real-photo findings that revised it.
-- **`calibrate_board()`'s `None`-return paths each log a `logger.warning()` with the specific
-  reason** (decode failure, too few ring contours, no bull disc resolved, radii out of expected
-  order, etc.) — reason-tagged rather than photo-id-tagged, since there's no stable photo
-  identifier outside a game session and the standalone `/api/score-dartboard` endpoint has none
-  at all. This turns "geometric mode's calibration is silently falling back to legacy" from a
-  guess into a countable-from-logs failure rate per reason (see `Plan.md`'s accuracy-improvement
-  plan, shared in chat, not checked into the repo).
-- **Tilt detection (not correction) via `BoardCalibration.tilt_ratio`.** `calibrate_board()` fits
-  an ellipse (`cv2.fitEllipse`) to the outer double-ring contour and records the minor/major axis
-  ratio as `tilt_ratio` (1.0 = reads as a perfect circle, i.e. camera square-on to the board;
-  lower = more perspective foreshortening). In `_analyze_dartboard_photo_geometric()`, if
-  `tilt_ratio` falls below `calibration.TILT_WARNING_ASPECT_RATIO_THRESHOLD` (provisional, not
-  yet tuned against real photos — same unvalidated status as the HSV thresholds), the returned
-  `ScoreResult.warnings` (a new plain `list[str]`, empty in legacy mode) gets a "this photo looks
-  tilted, try shooting straight-on" message, rendered in `TurnScreen.jsx` as a `.turn-warning`
-  banner. This is deliberately detection-only — `classify_ring()`/`classify_segment()` still
-  assume a true circle, so a flagged photo's ring/segment reads aren't corrected, just flagged for
-  the human same as `near_boundary`/`confidence` already are. Full perspective *correction*
-  (fitting the transform and rectifying tip coordinates before classification) was scoped but
-  deliberately not built — it requires `BoardCalibration` to carry a transform (today it's pure
-  scalars: `cx`/`cy` + six radii) and a center-finding rewrite (today's center is just the
-  midpoint of the double and triple ring's independently-fit `minEnclosingCircle` centers, which
-  is itself biased under real tilt, not a fix) — real engineering effort that should only be
-  spent once eval data (see below) shows the cheap warning isn't enough.
-  `TurnScreen.jsx` also now shows a small always-on capture-guidance hint (`.turn-capture-hint`)
-  near the file input, independent of any per-photo warning.
+  smoke test comparing legacy-mode output before/after adding the tip fields). Validated against
+  one real photo with known ground truth across several live-API runs (not yet a systematic
+  multi-photo test set, not flipped to the default) — see `plan_dartsight.md` (shared in chat,
+  not checked into the repo) and the project memory for the full history of what's been tried
+  and found.
+- **A one-photo finding worth watching, not yet acted on:** the ruler-measured `INNER_BULL_RATIO`
+  produces a noticeably smaller `inner_bull_r` (~15-18px on this project's test photo) than the
+  deleted HSV code's fallback ever did (`outer_bull_r * 0.5`, ~26px — itself never a real
+  detection on this photo, see above), which makes the innermost, highest-value ring more
+  sensitive to ordinary `bull_x`/`bull_y` and tip-coordinate noise. One live eval run
+  (`evals/baseline_phase3.txt`) saw `inner_bull` ring-match drop to 0/1 with the miss going
+  unflagged by `near_boundary`. Not enough data from one photo to change anything (raising
+  `NEAR_BOUNDARY_MIN_PX` specifically for the bull rings is the likely fix if this holds up),
+  but don't be surprised if this needs revisiting once more eval photos exist.
+- `ScoreResult.warnings` (a plain `list[str]`, empty in legacy mode, populated by the
+  rotation-consistency check above in geometric mode) renders in `TurnScreen.jsx` as a
+  `.turn-warning` banner. `TurnScreen.jsx` also shows a small always-on capture-guidance hint
+  (`.turn-capture-hint`) near the file input, independent of any per-photo warning.
 - **`geometry.NEAR_BOUNDARY_MIN_PX` is an absolute-pixel floor under `NEAR_BOUNDARY_TOLERANCE`'s
   percentage-of-radius design.** A pure percentage under-flags borderline hits on the two
   smallest-radius boundaries (`inner_bull_r`/`outer_bull_r`): documented call-to-call tip noise is
@@ -252,22 +277,25 @@ module visibly outgrows a screenful of code, same standard used to decide the or
   confidence dart nowhere near a boundary costs nothing extra; a turn where most darts are
   borderline could cost several times its baseline API spend. `evals/run_eval.py`'s docstring
   flags this cost note for anyone running it repeatedly against a real photo set.
-- **`evals/` is a scaffolded (not yet populated) accuracy eval harness** for comparing legacy vs.
-  geometric scoring against hand-labeled ground truth — `evals/ground_truth.json` (currently
-  empty `typical`/`stress` bucket lists — see `Plan.md` for why real photos are split this way:
-  `typical` for deciding the eventual default, `stress` for validating fixes against deliberately
-  tilted/cluttered photos) plus `evals/run_eval.py`, which calls `scoring.py`'s internal
-  `_analyze_dartboard_photo_legacy`/`_analyze_dartboard_photo_geometric` directly against every
-  listed photo and reports, per bucket: ring/segment/full match rate (aggregate and per ring
-  type), tip-localization pixel error where ground truth includes `tip_x`/`tip_y`, each mode's
-  uncertainty-flag precision/recall against actual mismatches, and geometric mode's
-  fallback-to-legacy rate. Photo-to-ground-truth dart matching falls back to a
-  descending-score pairing when tip coordinates aren't available on both sides — a known,
-  documented scaffold limitation (see the function's docstring), not something to trust as exact
-  once real data is in place. `evals/photos/{typical,stress}/` are gitignored (real captured
-  photos, not source, same treatment as `backend/history.db`); `run_eval.py` and
-  `ground_truth.json` itself are tracked. Running it with zero ground-truth entries (the current
-  state) just reports that plainly rather than fabricating a result.
+- **`evals/` is an accuracy eval harness** for comparing legacy vs. geometric scoring against
+  hand-labeled ground truth — `evals/ground_truth.json` (one real hand-labeled photo in
+  `typical` as of 2026-07-31, `stress` still empty — see `plan_dartsight.md` for why real photos
+  are split this way: `typical` for deciding the eventual default, `stress` for validating fixes
+  against deliberately tilted/cluttered photos) plus `evals/run_eval.py`, which calls
+  `scoring.py`'s internal `_analyze_dartboard_photo_legacy`/`_analyze_dartboard_photo_geometric`
+  directly against every listed photo and reports, per bucket: ring/segment/full match rate
+  (aggregate and per ring type), tip-localization pixel error where ground truth includes
+  `tip_x`/`tip_y`, and each mode's uncertainty-flag precision/recall against actual mismatches.
+  It also still reports a "fallback-to-legacy rate" for geometric mode — that path no longer
+  exists post-Phase-3 (`boardref.derive_calibration()` never returns `None`), so this metric now
+  always reads 0/N by construction; harmless, but no longer a meaningful signal. Photo-to-
+  ground-truth dart matching falls back to a descending-score pairing when tip coordinates
+  aren't available on both sides — a known, documented scaffold limitation (see the function's
+  docstring), not something to trust as exact once more real data is in place.
+  `evals/photos/{typical,stress}/` are gitignored (real captured photos, not source, same
+  treatment as `backend/history.db`); `run_eval.py`, `ground_truth.json`, and the recorded
+  `evals/baseline_phase0.txt`/`baseline_phase3.txt` run logs are tracked. Running it with zero
+  ground-truth entries reports that plainly rather than fabricating a result.
 - **Persistence is SQLite**, one file at `backend/history.db` (gitignored, auto-created by
   `init_db()` on import). Four tables: `sessions`, `players` (one row per session per slot,
   `slot` is the player's index — currently always 0 or 1), `darts` (one row per dart per
@@ -398,10 +426,11 @@ machine anymore). Key pieces:
 - Manual score correction in the UI is considered essential, not optional — vision
   models aren't reliable on thin ring boundaries, so don't remove or bypass the
   analyze/confirm split described above.
-- Out of scope for now: user accounts and a custom-*trained* CV model — the geometric scoring
-  path's OpenCV usage (`calibration.py`) is classical, non-ML image processing (HSV masking,
-  contour/circle fitting), no training/dataset/weights involved, so it doesn't cross this line.
-  Deployment is now
+- Out of scope for now: user accounts and a custom-*trained* CV model — `calibration.py`'s
+  remaining OpenCV usage (`resize_for_analysis()`/`crop_around_point()`, plain resize/crop, no
+  ring detection anymore — see `boardref.py` and the geometric scoring section above) is
+  classical, non-ML image processing, no training/dataset/weights involved, so it doesn't cross
+  this line. Deployment is now
   partially acted on — the backend has been deployed to Railway (out-of-band; no Railway
   config/IaC lives in this repo) and the frontend points at it via `VITE_API_BASE` — but CORS
   is still wide open (`allow_origins=["*"]`) and there's no auth, so treat this as a dev/demo

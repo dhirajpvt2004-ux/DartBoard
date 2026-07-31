@@ -57,8 +57,11 @@ class LegacyAnalyzedDart(Dart):
 
 
 class LegacyScoreResult(BaseModel):
+    # No total_score field (Plan.md Phase 1.2) — scoring.py recomputes each dart's score
+    # (and the total) deterministically via geometry.compute_score() rather than trusting
+    # Claude's arithmetic, so asking Claude for a number that gets thrown away would waste
+    # tokens and invite a silent mismatch instead of a logged one.
     darts: list[LegacyAnalyzedDart]
-    total_score: int
 
 
 class DetectedTip(BaseModel):
@@ -69,10 +72,36 @@ class DetectedTip(BaseModel):
     # accurate at: locating the tip.
     tip_x: float
     tip_y: float
+    # Which of GEOMETRIC_SCORE_PROMPT's three tip-finding methods Claude actually used
+    # (Plan.md Phase 2.1) — a direct report of estimator quality, since the tip is never
+    # directly visible (it's buried in the board) and has to be inferred. "extrapolated" is
+    # the least reliable of the three (the flight's axis projected forward, rather than a
+    # directly-observed shaft/shadow convergence point), so scoring.py treats it as an
+    # automatic uncertainty trigger alongside near_boundary and non-"high" confidence.
+    method: Literal["shaft", "shadow", "extrapolated"]
     confidence: Literal["high", "medium", "low"]
 
 
-class TipDetectionResult(BaseModel):
+class LabelPoint(BaseModel):
+    x: float
+    y: float
+
+
+class BoardReference(BaseModel):
+    # Plan.md Phase 3.2 — replaces per-photo HSV/contour calibration (calibration.py's deleted
+    # calibrate_board()) with reference points Claude already reports reliably: the bull center
+    # and the four edge-of-number-ring labels at (nominally) top/right/bottom/left. See
+    # boardref.derive_calibration() for how these become a BoardCalibration.
+    bull_x: float
+    bull_y: float
+    label_20: LabelPoint
+    label_6: LabelPoint
+    label_3: LabelPoint
+    label_11: LabelPoint
+
+
+class BoardAndTips(BaseModel):
+    board: BoardReference
     darts: list[DetectedTip]
 
 
@@ -93,10 +122,18 @@ class BoardCalibration(BaseModel):
     triple_outer_r: float
     double_inner_r: float
     double_outer_r: float
-    # Minor/major axis ratio of an ellipse fit to the outer ring contour — 1.0 is a perfect
-    # circle (camera square-on), lower means more perspective tilt. Detection only, not
-    # correction — see calibration.py's TILT_WARNING_ASPECT_RATIO_THRESHOLD.
-    tilt_ratio: float = 1.0
+    # Plan.md Phase 3.3 — replaces the module-level geometry.ROTATION_OFFSET constant (which
+    # assumed segment 20 sits straight up in every photo) with a per-photo value computed from
+    # where Claude actually reported label_20 relative to the bull center. geometry.
+    # classify_segment()/_is_near_segment_boundary() read this instead of the module constant,
+    # so a rotated photo is handled correctly instead of assumed away.
+    rotation_offset: float = -9.0
+    # Which aspects of this calibration are approximated rather than directly measured/checked
+    # (Plan.md Phase 1.3, repurposed under Phase 3's board-reference calibration) — e.g.
+    # "rotation_consistency" when boardref.py's cross-axis label consistency check fails. A
+    # non-empty list means at least one aspect of this calibration is suspect, so every dart in
+    # the turn gets near_boundary forced on (see scoring.py) rather than trusting it blindly.
+    approximated: list[str] = Field(default_factory=list)
 
 
 class WinnerInfo(BaseModel):

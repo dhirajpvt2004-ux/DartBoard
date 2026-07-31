@@ -2,10 +2,7 @@ import math
 
 from models import BoardCalibration
 
-# How close (as a fraction of the relevant boundary radius) a tip can be to a ring boundary
-# before it's flagged for manual review regardless of Claude's self-reported confidence — this
-# is exactly the situation where a small tip-coordinate error would flip a triple/double read
-# into a single, or vice versa.
+
 NEAR_BOUNDARY_TOLERANCE = 0.03
 
 # A pure percentage shrinks below real coordinate noise for the two smallest-radius boundaries
@@ -20,41 +17,60 @@ NEAR_BOUNDARY_MIN_PX = 8.0
 # against a real photo (see project memory) that segment reading — not just ring — was
 # actually the dominant error source: Claude's own segment guesses were wrong on 3 of 4
 # non-bullseye darts on a real test photo, while angle-based classification using this table
-# against the same (accurate) tip coordinates got all 4 right with zero rotation tuning. Only
-# validated on one photo taken close to straight-on (board not visibly tilted/rotated) —
-# ROTATION_OFFSET=0 assumes the photo is reasonably upright; a meaningfully rotated/tilted
-# photo could still need a nonzero offset or a different approach entirely. Not yet re-tested
-# against a rotated photo.
+# against the same (accurate) tip coordinates got all 4 right with zero rotation tuning.
+#
+# HALF_WEDGE_OFFSET = -9.0 (Plan.md Phase 1.1). classify_segment() computes
+# index = int(angle // 18), and SEGMENT_ORDER[0] = 20 — with offset 0 that places
+# segment 20's wedge at [0°, 18°) from top-dead-center, but on a real board 20 is
+# *centered* on top-dead-center: its wedge spans [-9°, +9°). Offset 0 rotated the
+# whole segment map by +9°, misclassifying any tip in the counter-clockwise half of
+# its true wedge as the neighboring segment. Verified directly against this photo's
+# ground truth (evals/ground_truth.json): with offset 0, 2 of 5 darts computed the
+# wrong segment (9 instead of 12, 15 instead of 2); with offset -9.0, all 5 matched,
+# and the total (130) matches the hand-verified score. `_is_near_segment_boundary()`
+# below reads the same expression, so it's corrected by this same constant — under
+# offset 0 it fired at wedge *centres* (angle % 18 ≈ 0 there), not at the wires,
+# which is backwards from its intent.
+#
+# Plan.md Phase 3.3 — this used to be the full ROTATION_OFFSET applied against an assumed
+# "segment 20 is straight up in the image" convention. Now cal.rotation_offset (computed in
+# boardref.derive_calibration() from where label_20 actually sits relative to the bull, per
+# photo) carries that assumption instead, folding this same -9.0 half-wedge correction on top
+# of the measured angle. This constant is now just the half-wedge piece, kept as a named
+# constant (rather than an inline -9.0 in boardref.py) so both places that need it can't drift
+# apart.
 SEGMENT_ORDER = [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5]
-ROTATION_OFFSET = 0.0
+HALF_WEDGE_OFFSET = -9.0
 
 
 def classify_segment(x: float, y: float, cal: BoardCalibration) -> int:
     dx, dy = x - cal.cx, y - cal.cy
-    angle = (math.degrees(math.atan2(dx, -dy)) - ROTATION_OFFSET) % 360
+    angle = (math.degrees(math.atan2(dx, -dy)) - cal.rotation_offset) % 360
     index = int(angle // 18) % 20
     return SEGMENT_ORDER[index]
 
 
 # How close (in degrees) a tip's angle can be to a wedge (segment) boundary before flagging
-# for review — confirmed necessary against a real photo: 3 of 4 non-bullseye darts sat within
-# 0.3-2.4° of the 18°-wide wedge boundary, and normal call-to-call tip-coordinate noise
-# (~5-15px) was enough to flip the computed segment across that line. This isn't a coordinate
-# bug — those darts were genuinely thrown close to a wedge edge — so it's flagged for human
+# for review — small call-to-call tip-coordinate noise (~5-15px) can flip the computed segment
+# across a wedge line for a dart genuinely thrown close to a wire, so it's flagged for human
 # review rather than silently trusted either way, same philosophy as NEAR_BOUNDARY_TOLERANCE.
+# (An earlier version of this comment claimed "3 of 4 non-bullseye darts sat within 0.3-2.4° of
+# the wedge boundary" as evidence for this constant — that measurement was taken under the
+# ROTATION_OFFSET=0 bug fixed above, where angle % 18 ≈ 0 fires at wedge *centres*, not wires.
+# Those darts sat near centres, not boundaries; re-measure the real flag rate against
+# ROTATION_OFFSET=-9.0 before drawing conclusions about how often this actually fires.)
 SEGMENT_BOUNDARY_TOLERANCE_DEGREES = 3.0
 
 
 def _is_near_segment_boundary(x: float, y: float, cal: BoardCalibration) -> bool:
     dx, dy = x - cal.cx, y - cal.cy
-    angle = (math.degrees(math.atan2(dx, -dy)) - ROTATION_OFFSET) % 360
+    angle = (math.degrees(math.atan2(dx, -dy)) - cal.rotation_offset) % 360
     dist_to_boundary = min(angle % 18, 18 - (angle % 18))
     return dist_to_boundary <= SEGMENT_BOUNDARY_TOLERANCE_DEGREES
 
 
 def classify_ring(x: float, y: float, cal: BoardCalibration) -> str:
-    """Ring classification is a pure function of distance from center — no angle needed.
-    Segment (which needs angle) stays Claude's job; see scoring.py."""
+    """Ring classification is a pure function of distance from center — no angle needed."""
     dist = math.hypot(x - cal.cx, y - cal.cy)
     if dist <= cal.inner_bull_r:
         return "inner_bull"
